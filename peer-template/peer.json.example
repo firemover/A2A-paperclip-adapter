@@ -4,6 +4,6 @@
   "endpoint": "http://127.0.0.1:18810/",
   "expectedCardName": "ExamplePeer",
   "bindingKey": "ExamplePeer",
-  "protocolProfile": "a2a-jsonrpc-task-v1",
-  "receiptPrefixes": []
+  "protocolProfile": "a2a-0.3-jsonrpc-message-send-tasks-get",
+  "receiptTexts": []
 }

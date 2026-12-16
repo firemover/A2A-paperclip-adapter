@@ -1,13 +1,15 @@
 import { readFile } from 'node:fs/promises';
-import { createPeerAdapter } from '../bridge.mjs';
+import { configurationFailureAdapter, createPeerAdapter, normalizePeerProfile } from '../bridge.mjs';
 
-async function loadProfile() {
-  const raw = JSON.parse(await readFile(new URL('./peer.json', import.meta.url), 'utf8'));
-  return raw;
+let profile = null;
+try {
+  profile = normalizePeerProfile(JSON.parse(await readFile(new URL('./peer.json', import.meta.url), 'utf8')));
+} catch {
+  // Invalid operator configuration is reported by the adapter, not as a module-load crash.
 }
 
-const profile = await loadProfile();
-
-export const type = profile.adapterType;
-export const label = `Continuum · ${profile.name}`;
-export const createServerAdapter = () => createPeerAdapter(profile);
+export const type = profile?.adapterType ?? 'continuum_peer';
+export const label = profile ? `Continuum · ${profile.name}` : 'Continuum · invalid peer configuration';
+export const createServerAdapter = () => profile
+  ? createPeerAdapter(profile)
+  : configurationFailureAdapter('Peer profile is missing or invalid; no external work was sent');
