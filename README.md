@@ -1,6 +1,6 @@
 # Continuum A2A adapter for Paperclip
 
-Configurable Paperclip adapter package for one operator-selected A2A peer. It is intentionally limited to the tested `a2a-jsonrpc-task-v1` profile described in [CONTRACT.md](CONTRACT.md); it does not claim compatibility with every A2A agent.
+Configurable Paperclip adapter package for one operator-selected A2A peer. It is intentionally limited to the tested `a2a-0.3-jsonrpc-message-send-tasks-get` profile described in [CONTRACT.md](CONTRACT.md); it does not claim compatibility with every A2A agent.
 
 ## Files
 
@@ -13,17 +13,17 @@ Configurable Paperclip adapter package for one operator-selected A2A peer. It is
 ## Configure a peer
 
 1. Copy `peer-template/` to a sibling directory such as `peer-example/`; the template imports `../bridge.mjs`, so it must remain beside the shared module.
-2. Copy `peer.json.example` to `peer.json` in that directory. Set a unique `name`, `adapterType`, `endpoint`, `expectedCardName`, `bindingKey`, and `protocolProfile`. The only supported profile is `a2a-jsonrpc-task-v1`. Optional `receiptPrefixes` lists exact response prefixes that this peer uses for transport acknowledgements; they are part of the approval fingerprint.
+2. Copy `peer.json.example` to `peer.json` in that directory. Set a unique `name`, `adapterType`, `endpoint`, `expectedCardName`, `bindingKey`, and `protocolProfile`. The only supported profile is `a2a-0.3-jsonrpc-message-send-tasks-get`. Optional `receiptTexts` lists exact full responses from this peer that are known transport acknowledgements; matching is exact, never prefix-based, and these values are part of the approval fingerprint.
 3. Create `binding.local.json` from `binding.json.example`, add the trusted Paperclip `companyId` and UUID under the chosen `bindingKey`, and restrict the file to the service user (`chmod 600`). This file is local operator configuration and is ignored by Git. Never commit real company or agent identifiers.
 4. Optionally set `CONTINUUM_PAPERCLIP_API_URL` for the Paperclip API base (default `http://127.0.0.1:3100/api`). Remote Paperclip API URLs must use HTTPS. Credentials, query strings, and fragments are rejected; plain HTTP is allowed only for loopback.
 5. Install the peer directory in Paperclip using **Settings → Adapters → Install from local directory**. The resulting adapter can only run on a local Paperclip execution target.
 6. Create an operator approval for the exact issue brief and the normalized profile fingerprint. The approval is invalidated when the recipient profile changes. A prior or uncertain dispatch must be reconciled, never blindly resent.
 
-The configured A2A endpoint is static. Discovery reads the Agent Card to check its declared name; discovery cannot change the approved endpoint or establish cryptographic identity. The A2A request carries no Paperclip JWT or other authorization header. Do not put secrets in issue text.
+The configured A2A endpoint is static. Discovery reads the Agent Card and requires its declared name, URL, preferred JSON-RPC transport and protocol version to match that static profile; it cannot change the approved endpoint or establish cryptographic identity. The A2A request carries no Paperclip JWT or other authorization header. Do not put secrets in issue text.
 
 ## Supported protocol subset
 
-The adapter sends a nonblocking JSON-RPC `message/send` request with one text part, then polls the returned task using `tasks/get`. It accepts `submitted` and `working` while polling, and publishes only a completed task with bounded, nonempty text artifact content that is not an echo, `pong`, or configured receipt. Other transports, streaming, auth schemes, task shapes, result types, and protocol negotiation are unsupported and must fail closed.
+The adapter implements A2A v0.3.0 JSON-RPC 2.0 (`protocolVersion: 0.3`, `preferredTransport: JSONRPC`): `message/send` with `configuration.blocking: false`, then `tasks/get` polling. It accepts `submitted`/`working`, polls at most 250 times and within the configured deadline, and publishes only `completed` with bounded nonempty text that is not an echo, `pong`, or an exact configured receipt. Before dispatch it checks the Agent Card name, endpoint URL and declared transport/version against the static profile. Other transports, streaming, auth schemes, task shapes, result types, and protocol negotiation are unsupported and must fail closed.
 
 ## Tests
 
