@@ -212,6 +212,11 @@ function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = load
         await dispatch.record({peerTaskId: taskId, peerFingerprint: fingerprint});
         const state = t => t?.status?.state;
         let polls = 0;
+        if (state(task) === 'completed') {
+          task = await rpc('tasks/get', {id: taskId});
+          polls += 1;
+          if (task.id !== taskId) reject('A2A task identity changed between message/send and tasks/get');
+        }
         while (tokens.has(state(task)) && polls < MAX_POLLS) {
           await delay(1200, undefined, {signal});
           task = await rpc('tasks/get', {id: taskId});

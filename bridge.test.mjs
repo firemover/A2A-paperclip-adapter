@@ -19,7 +19,7 @@ const peerProfiles = {
   PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get'},
   PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.'], receiptPrefixes:['Task accepted:']},
 };
-function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
+function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
   const id = name === 'PeerOne' ? PeerOne : PeerTwo;
   const context = { issueId, wakeReason: notAssigned ? 'issue_commented' : 'issue_assigned' };
   const controller = new AbortController();
@@ -60,7 +60,8 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
     if (noAnswer) return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'completed'}, history:history(), metadata:{ouroboros:{delivery:{class:'no_answer'}}}}});
     if (state === 'working' && data.method === 'message/send') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state}}});
     if (foreverWorking && data.method === 'tasks/get') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'working'}}});
-    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:foreignTask ? 'alien' : 't1', status:{state:state === 'working' ? 'completed' : state}, history:history(), artifacts:[{parts:[{kind:'text',text:echo ? brief : answer}]}]}});
+    const responseTaskId = changeTaskIdOnGet && data.method === 'tasks/get' ? 'alien' : foreignTask ? 'alien' : 't1';
+    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:responseTaskId, status:{state:state === 'working' ? 'completed' : state}, history:history(), artifacts:[{parts:[{kind:'text',text:echo ? brief : answer}]}]}});
   };
   let reserved = false;
   let approvals = 0;
@@ -86,7 +87,7 @@ for (const name of ['PeerOne','PeerTwo']) test(`${name}: checkout, dispatch once
   assert.match(writes(f)[0].opts.body, /Brief SHA-256: [a-f0-9]{64}/);
   assert.equal(writes(f)[0].opts.headers.Authorization, 'Bearer ' + fixtureKey);
 });
-for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
+for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, immediateTaskIdChanges:{changeTaskIdOnGet:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
   test(`${label} is not successful and posts no comment`, async () => {
     const f = fixture('PeerTwo', opts);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
@@ -131,7 +132,7 @@ test('after write conflict the peer is not replayed', async () => {
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 1);
   assert.match(r.errorMessage,/reconcile before retry/);
-  assert.equal(peers(f).length, 1);
+  assert.equal(peers(f).length, 2);
   assert.equal(writes(f).length, 1);
 });
 
@@ -152,7 +153,7 @@ test('a new run after publication failure cannot resubmit the same issue', async
   f.ctx.runId = '00000000-0000-4000-8000-000000000099';
   const r = await f.adapter.execute(f.ctx);
   assert.match(r.errorMessage, /prior attempt/);
-  assert.equal(peers(f).length, 1);
+  assert.equal(peers(f).length, 2);
 });
 
 for (const opts of [{changeWhileWorking:true},{revokeWhileWorking:true}]) test(`do not attach an obsolete result: ${JSON.stringify(opts)}`, async () => {
@@ -210,7 +211,7 @@ test('terminal no_answer is a visible failure without retry or comment', async (
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 1);
   assert.match(r.errorMessage, /completed answer|exact transport receipt/);
-  assert.equal(peers(f).length, 1);
+  assert.equal(peers(f).length, 2);
   assert.equal(writes(f).length, 0);
 });
 
