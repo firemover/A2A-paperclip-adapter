@@ -1,4 +1,5 @@
 operator-state/
+peer.json
 binding.local.*
 node_modules/
 .DS_Store

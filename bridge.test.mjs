@@ -17,7 +17,7 @@ const fixtureKey = 'keep-on-paperclip';
 const local = 'http://127.0.0.1:3100/api/issues/' + issueId;
 const peerProfiles = {
   PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get'},
-  PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.']},
+  PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.'], receiptPrefixes:['Task accepted:']},
 };
 function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
   const id = name === 'PeerOne' ? PeerOne : PeerTwo;
@@ -83,7 +83,7 @@ for (const name of ['PeerOne','PeerTwo']) test(`${name}: checkout, dispatch once
   assert.match(writes(f)[0].opts.body, /Brief SHA-256: [a-f0-9]{64}/);
   assert.equal(writes(f)[0].opts.headers.Authorization, 'Bearer ' + fixtureKey);
 });
-for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
+for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
   test(`${label} is not successful and posts no comment`, async () => {
     const f = fixture('PeerTwo', opts);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
@@ -219,6 +219,7 @@ const exampleProfile = {
   bindingKey: 'ExamplePeer',
   protocolProfile: 'a2a-0.3-jsonrpc-message-send-tasks-get',
   receiptTexts: [],
+  receiptPrefixes: [],
 };
 
 test('peer profile normalization enforces the fixed credential-free contract', () => {
@@ -344,6 +345,7 @@ test('configured generic peer completes via message/send and is bound in approva
   const changedProfile = normalizePeerProfile({...exampleProfile, endpoint:'http://127.0.0.1:18811/'});
   assert.notEqual(peerFingerprint(changedProfile), fp);
   assert.notEqual(peerFingerprint(normalizePeerProfile({...exampleProfile, receiptTexts:['Task accepted.']})), fp);
+  assert.notEqual(peerFingerprint(normalizePeerProfile({...exampleProfile, receiptPrefixes:['Task accepted:']})), fp);
   assert.notEqual(peerFingerprint(normalizePeerProfile({...exampleProfile, name:'Other Peer'})), fp);
   assert.notEqual(peerFingerprint(normalizePeerProfile({...exampleProfile, expectedCardName:'Other'})), fp);
 });

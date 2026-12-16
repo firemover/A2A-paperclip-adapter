@@ -6,7 +6,7 @@ import { open } from 'node:fs/promises';
 // A single issue can be dispatched at most once, even on a different run or peer.
 export const briefHash = text => createHash('sha256').update(text, 'utf8').digest('hex');
 
-export function peerFingerprint({ name, endpoint, protocolProfile, expectedCardName, bindingKey, adapterType, receiptTexts = [] }) {
+export function peerFingerprint({ name, endpoint, protocolProfile, expectedCardName, bindingKey, adapterType, receiptTexts = [], receiptPrefixes = [] }) {
   return createHash('sha256')
     .update(JSON.stringify({
       adapterType,
@@ -16,6 +16,7 @@ export function peerFingerprint({ name, endpoint, protocolProfile, expectedCardN
       expectedCardName,
       protocolProfile,
       receiptTexts,
+      receiptPrefixes,
     }), 'utf8')
     .digest('hex');
 }

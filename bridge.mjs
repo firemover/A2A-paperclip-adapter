@@ -47,13 +47,15 @@ export function normalizePeerProfile(input) {
   const bindingKey = typeof input.bindingKey === 'string' ? input.bindingKey.trim() : '';
   const protocolProfile = typeof input.protocolProfile === 'string' ? input.protocolProfile.trim() : '';
   const receiptTexts = input.receiptTexts === undefined ? [] : input.receiptTexts;
+  const receiptPrefixes = input.receiptPrefixes === undefined ? [] : input.receiptPrefixes;
   if (!/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]{0,63}$/u.test(name)) reject('Peer profile name must be a short single-line label');
   if (!/^[a-z][a-z0-9_]{1,63}$/.test(adapterType)) reject('Peer profile adapterType is invalid');
   if (!expectedCardName || expectedCardName.length > 128 || /[\u0000-\u001f\u007f]/.test(expectedCardName)) reject('Peer profile expectedCardName is required and must be single-line');
   if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(bindingKey)) reject('Peer profile bindingKey is invalid');
   if (protocolProfile !== PROTOCOL) reject(`Only protocol profile ${PROTOCOL} is supported`);
   if (!Array.isArray(receiptTexts) || receiptTexts.length > 16 || receiptTexts.some(x => typeof x !== 'string' || !x.trim() || x.length > 256 || /[\r\n]/.test(x))) reject('Peer profile receiptTexts must be up to 16 exact single-line responses of at most 256 characters');
-  const allowedKeys = new Set(['name', 'adapterType', 'endpoint', 'expectedCardName', 'bindingKey', 'protocolProfile', 'receiptTexts']);
+  if (!Array.isArray(receiptPrefixes) || receiptPrefixes.length > 16 || receiptPrefixes.some(x => typeof x !== 'string' || !x.trim() || x.length > 256 || /[\r\n]/.test(x))) reject('Peer profile receiptPrefixes must be up to 16 exact single-line prefixes of at most 256 characters');
+  const allowedKeys = new Set(['name', 'adapterType', 'endpoint', 'expectedCardName', 'bindingKey', 'protocolProfile', 'receiptTexts', 'receiptPrefixes']);
   if (Object.keys(input).some(key => !allowedKeys.has(key))) reject('Peer profile accepts only the documented credential-free fields');
   let url;
   try { url = new URL(endpointRaw); } catch { reject('Peer profile endpoint must be an absolute URL'); }
@@ -71,6 +73,7 @@ export function normalizePeerProfile(input) {
     bindingKey,
     protocolProfile: PROTOCOL,
     receiptTexts: Object.freeze(receiptTexts.map(x => x.trim())),
+    receiptPrefixes: Object.freeze(receiptPrefixes.map(x => x.trim())),
   });
 }
 
@@ -216,9 +219,10 @@ function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = load
           .filter(part => part?.kind === 'text' && typeof part.text === 'string').map(part => part.text).join('\n').trim();
         const normalizedAnswer = answer.replace(/\r\n?/g, '\n').trim();
         const isReceiptOnly = answer === text || answer === `${notice}\n\n${text}` || /^pong[.!]?$/i.test(answer) ||
-          peer.receiptTexts.some(receipt => normalizedAnswer === receipt.replace(/\r\n?/g, '\n').trim());
+          peer.receiptTexts.some(receipt => normalizedAnswer === receipt.replace(/\r\n?/g, '\n').trim()) ||
+          peer.receiptPrefixes.some(prefix => normalizedAnswer.startsWith(prefix.replace(/\r\n?/g, '\n').trim()));
         if (!answer || answer.length > 24000 || isReceiptOnly) {
-          reject('A2A did not return a bounded, nonempty completed answer distinct from a configured exact transport receipt');
+          reject('A2A did not return a bounded, nonempty completed answer distinct from an echo, pong, or configured receipt');
         }
         const destination = await local();
         verifyIssue(destination);
