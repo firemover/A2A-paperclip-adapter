@@ -1,23 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { briefHash, dispatchState } from './dispatch-state.mjs';
-import { adapterFor } from './bridge.mjs';
-import * as blue from './blue/index.mjs';
-import * as ark from './ark/index.mjs';
+import { briefHash, dispatchState, peerFingerprint } from './dispatch-state.mjs';
+import { createPeerAdapter, normalizePeerProfile } from './bridge.mjs';
 
 const companyId = '00000000-0000-4000-8000-000000000001';
-const Blue = '00000000-0000-4000-8000-000000000002';
-const Ark = '00000000-0000-4000-8000-000000000003';
+const PeerOne = '00000000-0000-4000-8000-000000000002';
+const PeerTwo = '00000000-0000-4000-8000-000000000003';
 const issueId = '00000000-0000-4000-8000-000000000004';
 const runId = '00000000-0000-4000-8000-000000000005';
 const fixtureKey = 'keep-on-paperclip';
 const local = 'http://127.0.0.1:3100/api/issues/' + issueId;
-function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, deadlineMs = 300000} = {}) {
-  const id = name === 'Blue' ? Blue : Ark;
+const peerProfiles = {
+  PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-jsonrpc-task-v1'},
+  PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-jsonrpc-task-v1', receiptPrefixes:['Received task: ']},
+};
+function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, deadlineMs = 300000} = {}) {
+  const id = name === 'PeerOne' ? PeerOne : PeerTwo;
   const context = { issueId, wakeReason: notAssigned ? 'issue_commented' : 'issue_assigned' };
   const controller = new AbortController();
   const ctx = {runId, agent: {id, companyId}, context, authToken: fixtureKey, signal:controller.signal,
@@ -25,7 +28,7 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
   const brief = 'What is 29 + 13?';
   const record = {id: issueId, companyId, assigneeAgentId: id, status: 'todo', description: brief, title: 'Do not forward fixture title', ...issue};
   const calls = [];
-  const remote = `http://127.0.0.1:${name === 'Blue' ? '18800' : '18802'}/`;
+  const remote = peerProfiles[name].endpoint;
   const fetcher = async (url, opts) => {
     calls.push({url, opts});
     const data = opts.body ? JSON.parse(opts.body) : undefined;
@@ -36,8 +39,13 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
     if (url === local + '/checkout') return Response.json({...record, status:'in_progress'});
     if (url === local + '/comments' && !data) return Response.json(prior);
     if (url === local + '/comments') return rejectPublish ? Response.json({}, {status: 409}) : Response.json({id:'c1', body:data.body});
+    if (url === new URL('.well-known/agent-card.json', remote).toString()) {
+      assert.equal(opts.redirect, 'error');
+      return Response.json({name:badCard ? 'UnexpectedPeer' : peerProfiles[name].expectedCardName});
+    }
     assert.equal(url, remote);
-    if (hang) await new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), {once:true}));
+    assert.equal(opts.redirect, 'error');
+    if (hang && opts.method === 'POST') await new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), {once:true}));
     assert.deepEqual(opts.headers, {'Content-Type':'application/json'});
     if (data.method === 'message/send') {
       assert.deepEqual(Object.keys(data.params.message).sort(), ['messageId','parts','role']);
@@ -45,10 +53,10 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
       assert.match(opts.body, /What is 29 \+ 13\?/);
       assert.doesNotMatch(opts.body, /keep-on-paperclip|Do not forward fixture title/);
     }
-    if (rpcError) return Response.json({id:data.id, error:{code:-32603}});
-    if (noAnswer) return Response.json({id:data.id, result:{id:'t1', status:{state:'completed'}, metadata:{ouroboros:{delivery:{class:'no_answer'}}}}});
-    if (state === 'working' && data.method === 'message/send') return Response.json({id:data.id, result:{id:'t1', status:{state}}});
-    return Response.json({id:data.id, result:{id:foreignTask ? 'alien' : 't1', status:{state:state === 'working' ? 'completed' : state}, artifacts:[{parts:[{kind:'text',text:echo ? `Ark на связи. Приняла: ${brief}` : answer}]}]}});
+    if (rpcError) return Response.json({jsonrpc:'2.0', id:data.id, error:{code:-32603}});
+    if (noAnswer) return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'completed'}, metadata:{ouroboros:{delivery:{class:'no_answer'}}}}});
+    if (state === 'working' && data.method === 'message/send') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state}}});
+    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:foreignTask ? 'alien' : 't1', status:{state:state === 'working' ? 'completed' : state}, artifacts:[{parts:[{kind:'text',text:echo ? `Received task: ${brief}` : answer}]}]}});
   };
   let reserved = false;
   let approvals = 0;
@@ -57,18 +65,14 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
     reserved = true;
     return {record:async () => {}};
   }};
-  const adapter = adapterFor(name, {fetcher, bindingLoader:async () => ({companyId, Blue, Ark}), gate, delay:async () => {}, deadlineMs});
+  const adapter = createPeerAdapter(peerProfiles[name], {fetcher, bindingLoader:async () => ({companyId, PeerOne, PeerTwo}), gate, delay:async () => {}, deadlineMs});
   return {ctx, adapter, calls, controller};
 }
-const peers = f => f.calls.filter(c => typeof c !== 'string' && /:1880[02]\//.test(c.url));
-const writes = f => f.calls.filter(c => typeof c !== 'string' && c.url.endsWith('/comments') && c.opts.method === 'POST');
+const peers = f => f.calls.filter(c => typeof c !== 'string' && c.opts?.method === 'POST' && /:1881[01]\//.test(c.url));
+const writes = f => f.calls.filter(c => typeof c !== 'string' && typeof c.url === 'string' && c.url.endsWith('/comments') && c.opts?.method === 'POST');
 
-test('package entrypoints match each local factory', () => {
-  assert.equal(blue.createServerAdapter().type, 'continuum_blue');
-  assert.equal(ark.createServerAdapter().type, 'continuum_ark');
-});
-for (const name of ['Blue','Ark']) test(`${name}: checkout, dispatch once, post answer as isolated plain text`, async () => {
-  const f = fixture(name, {state:name === 'Blue' ? 'working' : 'completed'});
+for (const name of ['PeerOne','PeerTwo']) test(`${name}: checkout, dispatch once, post answer as isolated plain text`, async () => {
+  const f = fixture(name, {state:name === 'PeerOne' ? 'working' : 'completed'});
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 0, r.errorMessage);
   assert.equal(r.resultJson.commentId, 'c1');
@@ -80,37 +84,45 @@ for (const name of ['Blue','Ark']) test(`${name}: checkout, dispatch once, post 
 });
 for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, terminal:{state:'failed'}})) {
   test(`${label} is not successful and posts no comment`, async () => {
-    const f = fixture('Ark', opts);
+    const f = fixture('PeerTwo', opts);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
     assert.equal(writes(f).length, 0);
   });
 }
 for (const [label, change] of [['company', f=>f.ctx.agent.companyId = issueId], ['token', f=>delete f.ctx.authToken], ['unknown issue', f=>f.ctx.context.issueId = 'missing']]) {
   test(`${label} blocked before any network call`, async () => {
-    const f = fixture('Ark'); change(f);
+    const f = fixture('PeerTwo'); change(f);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
     assert.deepEqual(f.calls, []);
   });
 }
+test('unexpected Agent Card identity blocks dispatch before A2A POST', async () => {
+  const f = fixture('PeerTwo', {badCard:true});
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 1);
+  assert.match(r.errorMessage, /identity does not match/);
+  assert.equal(peers(f).length, 0);
+});
+
 test('foreign issue and terminal state cannot invoke peer', async () => {
-  for (const issue of [{companyId:issueId}, {assigneeAgentId:Blue}, {status:'done'}, {description:'ping'}]) {
-    const f = fixture('Ark', {issue});
+  for (const issue of [{companyId:issueId}, {assigneeAgentId:PeerOne}, {status:'done'}, {description:'ping'}]) {
+    const f = fixture('PeerTwo', {issue});
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
     assert.equal(peers(f).length, 0);
   }
 });
 test('non-assignment is an explicit no-op, not an external result', async () => {
-  const f = fixture('Ark', {notAssigned:true});
+  const f = fixture('PeerTwo', {notAssigned:true});
   assert.match((await f.adapter.execute(f.ctx)).summary,/No external work/);
   assert.deepEqual(f.calls, []);
 });
 test('known successful comment prevents replay of this run', async () => {
-  const f = fixture('Ark', {prior:[{authorAgentId:Ark,body:`Continuum Ark · run ${runId}\n\n    prior`}]});
+  const f = fixture('PeerTwo', {prior:[{authorAgentId:PeerTwo,body:`Continuum Peer Two · run ${runId}\n\n    prior`}]});
   assert.match((await f.adapter.execute(f.ctx)).summary,/already posted/);
   assert.equal(peers(f).length, 0);
 });
 test('after write conflict the peer is not replayed', async () => {
-  const f = fixture('Ark', {rejectPublish:true});
+  const f = fixture('PeerTwo', {rejectPublish:true});
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 1);
   assert.match(r.errorMessage,/reconcile before retry/);
@@ -119,18 +131,18 @@ test('after write conflict the peer is not replayed', async () => {
 });
 
 for (const opts of [{approve:false}, {changed:true}]) test(`unapproved brief cannot leave Paperclip: ${JSON.stringify(opts)}`, async () => {
-  const f = fixture('Blue', opts);
+  const f = fixture('PeerOne', opts);
   assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
   assert.equal(peers(f).length, 0);
 });
 test('Paperclip Stop handler is awaited before I/O', async () => {
-  const f = fixture('Blue');
+  const f = fixture('PeerOne');
   f.ctx.onCancellationReady = async () => f.controller.abort();
   assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
   assert.equal(f.calls.length, 0);
 });
 test('a new run after publication failure cannot resubmit the same issue', async () => {
-  const f = fixture('Blue', {rejectPublish:true});
+  const f = fixture('PeerOne', {rejectPublish:true});
   assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
   f.ctx.runId = '00000000-0000-4000-8000-000000000099';
   const r = await f.adapter.execute(f.ctx);
@@ -139,7 +151,7 @@ test('a new run after publication failure cannot resubmit the same issue', async
 });
 
 for (const opts of [{changeWhileWorking:true},{revokeWhileWorking:true}]) test(`do not attach an obsolete result: ${JSON.stringify(opts)}`, async () => {
-  const f = fixture('Blue', {...opts,state:'working'});
+  const f = fixture('PeerOne', {...opts,state:'working'});
   const r = await f.adapter.execute(f.ctx);
   assert.match(r.errorMessage, /retain peer receipt and reconcile/);
   assert.equal(peers(f).filter(c => JSON.parse(c.opts.body).method === 'message/send').length, 1);
@@ -151,18 +163,20 @@ test('filesystem approval and once-only reservation persist across fresh instanc
   t.after(() => rm(path, {recursive:true,force:true}));
   const dir = pathToFileURL(`${path}/`);
   const text = 'Approved work';
-  const binding = {issueId, companyId, agentId:Blue};
+  const binding = {issueId, companyId, agentId:PeerOne};
   const approvedHash = briefHash(text);
-  const args = {...binding,text};
+  const fp = peerFingerprint({endpoint:'http://127.0.0.1:18810/', protocolProfile:'a2a-jsonrpc-task-v1', expectedCardName:'ExamplePeer', bindingKey:'ExamplePeer', adapterType:'continuum_example'});
+  const args = {...binding,text,peerFingerprint:fp};
   const gate = dispatchState(dir);
   assert.equal(await gate.approved(args), false);
-  await writeFile(new URL(`${issueId}.approved.json`, dir), JSON.stringify({...binding,briefSha256:approvedHash}), {mode:0o600});
+  await writeFile(new URL(`${issueId}.approved.json`, dir), JSON.stringify({...binding,briefSha256:approvedHash,peerFingerprint:fp}), {mode:0o600});
   assert.equal(await gate.approved(args), true);
+  assert.equal(await gate.approved({...args,peerFingerprint:'0'.repeat(64)}), false);
   assert.equal(await gate.approved({...args,text:'Other work'}), false);
-  assert.equal(await gate.approved({...args,agentId:Ark}), false);
+  assert.equal(await gate.approved({...args,agentId:PeerTwo}), false);
   const receipt = await gate.reserve({...binding,runId,approvedHash});
   await receipt.record({peerTaskId:'synthetic-1'});
-  assert.equal(await dispatchState(dir).reserve({...binding,agentId:Ark,runId,approvedHash}), null);
+  assert.equal(await dispatchState(dir).reserve({...binding,agentId:PeerTwo,runId,approvedHash}), null);
   const [submitted, peer] = (await readFile(new URL(`${issueId}.dispatch.json`, dir),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
   assert.equal(submitted.approvedHash, approvedHash);
   assert.equal(peer.peerTaskId, 'synthetic-1');
@@ -171,7 +185,7 @@ test('filesystem approval and once-only reservation persist across fresh instanc
 test('deadline is visible and does not retry or publish', async () => {
   const keepAlive = setTimeout(() => {}, 1000);
   try {
-    const f = fixture('Blue', {hang:true, deadlineMs:20});
+    const f = fixture('PeerOne', {hang:true, deadlineMs:20});
     const r = await f.adapter.execute(f.ctx);
     assert.equal(r.exitCode, 1);
     assert.match(r.errorMessage, /deadline exceeded/);
@@ -181,10 +195,128 @@ test('deadline is visible and does not retry or publish', async () => {
 });
 
 test('terminal no_answer is a visible failure without retry or comment', async () => {
-  const f = fixture('Blue', {noAnswer:true});
+  const f = fixture('PeerOne', {noAnswer:true});
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 1);
   assert.match(r.errorMessage, /did not return a bounded, nonempty completed answer/);
   assert.equal(peers(f).length, 1);
   assert.equal(writes(f).length, 0);
+});
+
+const exampleProfile = {
+  name: 'ExamplePeer',
+  adapterType: 'continuum_example',
+  endpoint: 'http://127.0.0.1:18810/',
+  expectedCardName: 'ExamplePeer',
+  bindingKey: 'ExamplePeer',
+  protocolProfile: 'a2a-jsonrpc-task-v1',
+  receiptPrefixes: [],
+};
+
+test('peer profile normalization enforces the fixed credential-free contract', () => {
+  assert.deepEqual(normalizePeerProfile({...exampleProfile, endpoint: 'http://127.0.0.1:18810'}), {...exampleProfile});
+  assert.equal(normalizePeerProfile({...exampleProfile, endpoint:'https://peer.example/a2a'}).endpoint, 'https://peer.example/a2a/');
+  for (const bad of [
+    {...exampleProfile, protocolProfile: 'a2a-dynamic-negotiation'},
+    {...exampleProfile, endpoint: 'http://example.com/'},
+    {...exampleProfile, endpoint: 'https://user:pass@example.com/'},
+    {...exampleProfile, endpoint: 'https://example.com/?token=secret'},
+    {...exampleProfile, endpoint: 'https://example.com/#fragment'},
+    {...exampleProfile, endpoint: 'javascript:alert(1)'},
+
+    {...exampleProfile, token: 'secret'},
+    {...exampleProfile, headers: {Authorization: 'x'}},
+    {...exampleProfile, auth: 'bearer'},
+  ]) assert.throws(() => normalizePeerProfile(bad));
+});
+
+test('remote Paperclip API must use HTTPS and is rejected before contacting the peer', async () => {
+  const previous = process.env.CONTINUUM_PAPERCLIP_API_URL;
+  process.env.CONTINUUM_PAPERCLIP_API_URL = 'http://paperclip.example/api';
+  try {
+    const f = fixture('PeerOne');
+    const r = await f.adapter.execute(f.ctx);
+    assert.equal(r.exitCode, 1);
+    assert.match(r.errorMessage, /HTTPS remotely/);
+    assert.deepEqual(f.calls, []);
+  } finally {
+    if (previous === undefined) delete process.env.CONTINUUM_PAPERCLIP_API_URL;
+    else process.env.CONTINUUM_PAPERCLIP_API_URL = previous;
+  }
+});
+
+test('peer template loads through its external-adapter package entrypoint', async t => {
+  const profilePath = join(process.cwd(), 'peer-template', 'peer.json');
+  await writeFile(profilePath, JSON.stringify(exampleProfile), {flag:'wx'});
+  t.after(() => rm(profilePath, {force:true}));
+  const packagePath = join(process.cwd(), 'peer-template');
+  const pkg = JSON.parse(await readFile(join(packagePath, 'package.json'), 'utf8'));
+  assert.equal(pkg.exports['.'], './index.mjs');
+  const moduleUrl = `${pathToFileURL(join(packagePath, 'index.mjs')).href}?test=${Date.now()}`;
+  const plugin = await import(moduleUrl);
+  assert.equal(plugin.type, 'continuum_example');
+  assert.equal(plugin.createServerAdapter().type, 'continuum_example');
+  const fingerprint = execFileSync(process.execPath, ['--input-type=module', '-e',
+    "import { readFile } from 'node:fs/promises'; import { normalizePeerProfile } from '../bridge.mjs'; import { peerFingerprint } from '../dispatch-state.mjs'; const profile = normalizePeerProfile(JSON.parse(await readFile('./peer.json','utf8'))); console.log(peerFingerprint(profile));",
+  ], {cwd:packagePath, encoding:'utf8'}).trim();
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+});
+
+test('configured generic peer completes via message/send and is bound in approval and dispatch', async () => {
+  const Example = '00000000-0000-4000-8000-000000000006';
+  const normalized = normalizePeerProfile(exampleProfile);
+  const fp = peerFingerprint(normalized);
+  const controller = new AbortController();
+  const calls = [];
+  const record = {id:issueId, companyId, assigneeAgentId:Example, status:'todo', description:'What is 29 + 13?'};
+  const fetcher = async (url, opts = {}) => {
+    calls.push({url, opts});
+    if (url === local) return Response.json(record);
+    if (url === local + '/checkout') return Response.json({...record, status:'in_progress'});
+    if (url === local + '/comments' && !opts.body) return Response.json([]);
+    if (url === local + '/comments') return Response.json({id:'c1', body:JSON.parse(opts.body).body});
+    if (url === new URL('.well-known/agent-card.json', normalized.endpoint).toString()) return Response.json({name:'ExamplePeer'});
+    assert.equal(url, normalized.endpoint);
+    assert.deepEqual(opts.headers, {'Content-Type':'application/json'});
+    const rpc = JSON.parse(opts.body);
+    if (rpc.method === 'message/send') {
+      assert.equal(rpc.params.message.role, 'user');
+      assert.equal(rpc.params.message.messageId, runId);
+      assert.match(rpc.params.message.parts[0].text, /What is 29 \+ 13\?/);
+      return Response.json({jsonrpc:'2.0', id:rpc.id, result:{id:'t1', status:{state:'working'}}});
+    }
+    if (rpc.method === 'tasks/get') {
+      assert.deepEqual(rpc.params, {id:'t1'});
+      return Response.json({jsonrpc:'2.0', id:rpc.id, result:{id:'t1', status:{state:'completed'}, artifacts:[{parts:[{kind:'text',text:'Result: 42'}]}]}});
+    }
+    throw new Error('unexpected method');
+  };
+  const approvedArgs = [];
+  let reservedArgs;
+  const gate = {
+    approved: async args => { approvedArgs.push(args); return true; },
+    reserve: async args => { reservedArgs = args; return {record: async () => {}}; },
+  };
+  const adapter = createPeerAdapter(exampleProfile, {
+    fetcher,
+    bindingLoader: async () => ({companyId, ExamplePeer:Example}),
+    gate,
+    delay: async () => {},
+    deadlineMs: 1000,
+  });
+  const ctx = {runId, agent:{id:Example, companyId}, context:{issueId, wakeReason:'issue_assigned'}, authToken:fixtureKey,
+    signal:controller.signal, async onCancellationReady() {}, onDispatch() {}};
+  const r = await adapter.execute(ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(adapter.type, 'continuum_example');
+  assert.equal(approvedArgs.length, 3);
+  assert.equal(approvedArgs.every(a => a.peerFingerprint === fp), true);
+  assert.equal(reservedArgs.peerFingerprint, fp);
+  assert.equal(r.resultJson.peerFingerprint, fp);
+  const peerMethods = calls.filter(c => c.url === normalized.endpoint).map(c => JSON.parse(c.opts.body).method);
+  assert.deepEqual(peerMethods, ['message/send', 'tasks/get']);
+  const changedProfile = normalizePeerProfile({...exampleProfile, endpoint:'http://127.0.0.1:18811/'});
+  assert.notEqual(peerFingerprint(changedProfile), fp);
+  assert.notEqual(peerFingerprint(normalizePeerProfile({...exampleProfile, receiptPrefixes:['Receipt:']})), fp);
+  assert.notEqual(peerFingerprint(normalizePeerProfile({...exampleProfile, expectedCardName:'Other'})), fp);
 });

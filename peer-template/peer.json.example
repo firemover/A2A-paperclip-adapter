@@ -1,0 +1,9 @@
+{
+  "name": "ExamplePeer",
+  "adapterType": "continuum_example",
+  "endpoint": "http://127.0.0.1:18810/",
+  "expectedCardName": "ExamplePeer",
+  "bindingKey": "ExamplePeer",
+  "protocolProfile": "a2a-jsonrpc-task-v1",
+  "receiptPrefixes": []
+}
