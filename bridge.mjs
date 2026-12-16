@@ -103,6 +103,12 @@ async function loadBinding() {
   }
 }
 
+function taskEchoesMessage(task, message) {
+  return Array.isArray(task?.history) && task.history.some(item => item?.messageId === message.messageId &&
+    item?.role === 'user' && Array.isArray(item.parts) &&
+    item.parts.some(part => part?.kind === 'text' && part.text === message.parts[0].text));
+}
+
 function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = loadBinding, gate = dispatchState(), delay = wait, deadlineMs = 300000} = {}) {
   const peer = normalizePeerProfile(profile);
   const fingerprint = peerFingerprint(peer);
@@ -198,8 +204,9 @@ function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = load
         signal.throwIfAborted();
         ctx.onDispatch?.();
         dispatched = true;
-        let task = await rpc('message/send', {message: {role: 'user', messageId: ctx.runId,
-          parts: [{kind: 'text', text: `${notice}\n\n${text}`}]}, configuration: {blocking: false}});
+        const requestMessage = {role: 'user', messageId: ctx.runId,
+          parts: [{kind: 'text', text: `${notice}\n\n${text}`}]};
+        let task = await rpc('message/send', {message: requestMessage, configuration: {blocking: false}});
         const taskId = task.id;
         if (typeof taskId !== 'string' || !taskId || taskId.length > 256) reject('A2A did not return a usable task identity');
         await dispatch.record({peerTaskId: taskId, peerFingerprint: fingerprint});
@@ -215,6 +222,7 @@ function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = load
         const taskState = state(task);
         if (!terminalStates.has(taskState)) reject('A2A returned an unsupported or missing task state');
         if (taskState !== 'completed') reject(`A2A task ended without a completed answer (${taskState})`);
+        if (!taskEchoesMessage(task, requestMessage)) reject('A2A Task history does not echo the dispatched message ID and text; cannot bind this result to the request');
         const answer = (Array.isArray(task?.artifacts) ? task.artifacts : []).flatMap(a => Array.isArray(a?.parts) ? a.parts : [])
           .filter(part => part?.kind === 'text' && typeof part.text === 'string').map(part => part.text).join('\n').trim();
         const normalizedAnswer = answer.replace(/\r\n?/g, '\n').trim();

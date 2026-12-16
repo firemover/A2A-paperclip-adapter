@@ -19,7 +19,7 @@ const peerProfiles = {
   PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get'},
   PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.'], receiptPrefixes:['Task accepted:']},
 };
-function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
+function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
   const id = name === 'PeerOne' ? PeerOne : PeerTwo;
   const context = { issueId, wakeReason: notAssigned ? 'issue_commented' : 'issue_assigned' };
   const controller = new AbortController();
@@ -29,6 +29,8 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
   const record = {id: issueId, companyId, assigneeAgentId: id, status: 'todo', description: brief, title: 'Do not forward fixture title', ...issue};
   const calls = [];
   const remote = peerProfiles[name].endpoint;
+  let dispatchedMessage;
+  const history = () => [unlinkedTask ? {...dispatchedMessage, messageId:'other-message'} : dispatchedMessage];
   const fetcher = async (url, opts) => {
     calls.push({url, opts});
     const data = opts.body ? JSON.parse(opts.body) : undefined;
@@ -48,16 +50,17 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', iss
     if (hang && opts.method === 'POST') await new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), {once:true}));
     assert.deepEqual(opts.headers, {'Content-Type':'application/json'});
     if (data.method === 'message/send') {
+      dispatchedMessage = data.params.message;
       assert.deepEqual(Object.keys(data.params.message).sort(), ['messageId','parts','role']);
       assert.equal(data.params.message.parts.length, 1);
       assert.match(opts.body, /What is 29 \+ 13\?/);
       assert.doesNotMatch(opts.body, /keep-on-paperclip|Do not forward fixture title/);
     }
     if (rpcError) return Response.json({jsonrpc:'2.0', id:data.id, error:{code:-32603}});
-    if (noAnswer) return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'completed'}, metadata:{ouroboros:{delivery:{class:'no_answer'}}}}});
+    if (noAnswer) return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'completed'}, history:history(), metadata:{ouroboros:{delivery:{class:'no_answer'}}}}});
     if (state === 'working' && data.method === 'message/send') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state}}});
     if (foreverWorking && data.method === 'tasks/get') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'working'}}});
-    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:foreignTask ? 'alien' : 't1', status:{state:state === 'working' ? 'completed' : state}, artifacts:[{parts:[{kind:'text',text:echo ? brief : answer}]}]}});
+    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:foreignTask ? 'alien' : 't1', status:{state:state === 'working' ? 'completed' : state}, history:history(), artifacts:[{parts:[{kind:'text',text:echo ? brief : answer}]}]}});
   };
   let reserved = false;
   let approvals = 0;
@@ -83,7 +86,7 @@ for (const name of ['PeerOne','PeerTwo']) test(`${name}: checkout, dispatch once
   assert.match(writes(f)[0].opts.body, /Brief SHA-256: [a-f0-9]{64}/);
   assert.equal(writes(f)[0].opts.headers.Authorization, 'Bearer ' + fixtureKey);
 });
-for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
+for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
   test(`${label} is not successful and posts no comment`, async () => {
     const f = fixture('PeerTwo', opts);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
@@ -295,6 +298,7 @@ test('configured generic peer completes via message/send and is bound in approva
   const fp = peerFingerprint(normalized);
   const controller = new AbortController();
   const calls = [];
+  let dispatchedMessage;
   const record = {id:issueId, companyId, assigneeAgentId:Example, status:'todo', description:'What is 29 + 13?'};
   const fetcher = async (url, opts = {}) => {
     calls.push({url, opts});
@@ -307,6 +311,7 @@ test('configured generic peer completes via message/send and is bound in approva
     assert.deepEqual(opts.headers, {'Content-Type':'application/json'});
     const rpc = JSON.parse(opts.body);
     if (rpc.method === 'message/send') {
+      dispatchedMessage = rpc.params.message;
       assert.equal(rpc.params.message.role, 'user');
       assert.equal(rpc.params.message.messageId, runId);
       assert.match(rpc.params.message.parts[0].text, /What is 29 \+ 13\?/);
@@ -314,7 +319,7 @@ test('configured generic peer completes via message/send and is bound in approva
     }
     if (rpc.method === 'tasks/get') {
       assert.deepEqual(rpc.params, {id:'t1'});
-      return Response.json({jsonrpc:'2.0', id:rpc.id, result:{id:'t1', status:{state:'completed'}, artifacts:[{parts:[{kind:'text',text:'Result: 42'}]}]}});
+      return Response.json({jsonrpc:'2.0', id:rpc.id, result:{id:'t1', status:{state:'completed'}, history:[dispatchedMessage], artifacts:[{parts:[{kind:'text',text:'Result: 42'}]}]}});
     }
     throw new Error('unexpected method');
   };
