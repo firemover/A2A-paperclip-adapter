@@ -33,7 +33,8 @@ function verifyAgentCard(card, peer) {
   if (card?.name !== peer.expectedCardName) reject('Peer Agent Card name does not match the approved profile');
   let cardUrl;
   try { cardUrl = new URL(card?.url).toString(); } catch { reject('Peer Agent Card has no valid service URL'); }
-  if (cardUrl !== peer.endpoint || card?.preferredTransport !== 'JSONRPC' || card?.protocolVersion !== '0.3') {
+  if (cardUrl !== (peer.cardEndpoint ?? peer.endpoint) || card?.preferredTransport !== 'JSONRPC' ||
+      !['0.3', '0.3.0'].includes(card?.protocolVersion)) {
     reject('Peer Agent Card endpoint or protocol does not match the approved A2A 0.3 JSON-RPC profile');
   }
 }
@@ -46,6 +47,7 @@ export function normalizePeerProfile(input) {
   const expectedCardName = typeof input.expectedCardName === 'string' ? input.expectedCardName.trim() : '';
   const bindingKey = typeof input.bindingKey === 'string' ? input.bindingKey.trim() : '';
   const protocolProfile = typeof input.protocolProfile === 'string' ? input.protocolProfile.trim() : '';
+  const cardEndpointRaw = input.cardEndpoint === undefined ? endpointRaw : input.cardEndpoint;
   const receiptTexts = input.receiptTexts === undefined ? [] : input.receiptTexts;
   const receiptPrefixes = input.receiptPrefixes === undefined ? [] : input.receiptPrefixes;
   if (!/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]{0,63}$/u.test(name)) reject('Peer profile name must be a short single-line label');
@@ -55,7 +57,7 @@ export function normalizePeerProfile(input) {
   if (protocolProfile !== PROTOCOL) reject(`Only protocol profile ${PROTOCOL} is supported`);
   if (!Array.isArray(receiptTexts) || receiptTexts.length > 16 || receiptTexts.some(x => typeof x !== 'string' || !x.trim() || x.length > 256 || /[\r\n]/.test(x))) reject('Peer profile receiptTexts must be up to 16 exact single-line responses of at most 256 characters');
   if (!Array.isArray(receiptPrefixes) || receiptPrefixes.length > 16 || receiptPrefixes.some(x => typeof x !== 'string' || !x.trim() || x.length > 256 || /[\r\n]/.test(x))) reject('Peer profile receiptPrefixes must be up to 16 exact single-line prefixes of at most 256 characters');
-  const allowedKeys = new Set(['name', 'adapterType', 'endpoint', 'expectedCardName', 'bindingKey', 'protocolProfile', 'receiptTexts', 'receiptPrefixes']);
+  const allowedKeys = new Set(['name', 'adapterType', 'endpoint', 'cardEndpoint', 'expectedCardName', 'bindingKey', 'protocolProfile', 'receiptTexts', 'receiptPrefixes']);
   if (Object.keys(input).some(key => !allowedKeys.has(key))) reject('Peer profile accepts only the documented credential-free fields');
   let url;
   try { url = new URL(endpointRaw); } catch { reject('Peer profile endpoint must be an absolute URL'); }
@@ -64,11 +66,17 @@ export function normalizePeerProfile(input) {
   if (url.username || url.password) reject('Peer profile endpoint must not embed credentials');
   if (url.search || url.hash) reject('Peer profile endpoint must not contain a query string or fragment');
   if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) reject('Plain HTTP is allowed only for loopback endpoints');
+  let cardUrl;
+  try { cardUrl = new URL(cardEndpointRaw); } catch { reject('Peer profile cardEndpoint must be an absolute URL'); }
+  if (!['http:', 'https:'].includes(cardUrl.protocol) || !cardUrl.hostname || cardUrl.username || cardUrl.password || cardUrl.search || cardUrl.hash ||
+      (cardUrl.protocol === 'http:' && !isLoopbackHost(cardUrl.hostname))) reject('Peer profile cardEndpoint must be credential-free http(s)');
   if (!url.pathname.endsWith('/')) url.pathname += '/';
+  if (!cardUrl.pathname.endsWith('/')) cardUrl.pathname += '/';
   return Object.freeze({
     name,
     adapterType,
     endpoint: url.toString(),
+    cardEndpoint: cardUrl.toString(),
     expectedCardName,
     bindingKey,
     protocolProfile: PROTOCOL,

@@ -261,7 +261,8 @@ const exampleProfile = {
 };
 
 test('peer profile normalization enforces the fixed credential-free contract', () => {
-  assert.deepEqual(normalizePeerProfile({...exampleProfile, endpoint: 'http://127.0.0.1:18810'}), {...exampleProfile});
+  assert.deepEqual(normalizePeerProfile({...exampleProfile, endpoint: 'http://127.0.0.1:18810'}), {...exampleProfile, cardEndpoint: 'http://127.0.0.1:18810/'});
+  assert.equal(normalizePeerProfile({...exampleProfile, endpoint: 'http://127.0.0.1:18810/', cardEndpoint: 'http://127.0.0.1:18811'}).cardEndpoint, 'http://127.0.0.1:18811/');
   assert.equal(normalizePeerProfile({...exampleProfile, name:'Партнёр'}).name, 'Партнёр');
   assert.equal(normalizePeerProfile({...exampleProfile, endpoint:'https://peer.example/a2a'}).endpoint, 'https://peer.example/a2a/');
   for (const bad of [
