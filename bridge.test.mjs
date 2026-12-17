@@ -94,7 +94,7 @@ for (const name of ['PeerOne','PeerTwo']) test(`${name}: checkout, dispatch once
   assert.match(writes(f)[0].opts.body, /Brief SHA-256: [a-f0-9]{64}/);
   assert.equal(writes(f)[0].opts.headers.Authorization, 'Bearer ' + fixtureKey);
 });
-for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, artifactHistoryMismatch:{historyAnswer:'Different output'}, whitespaceHistoryMismatch:{answer:'  Result: 42 @someone',historyAnswer:'Result: 42 @someone'}, missingAgentHistory:{missingAgentHistory:true}, nonTextArtifact:{artifactNonText:true}, staleMatchingAgent:{staleMatchingAgent:true, historyAnswer:'Result: 42 @someone', answer:'New result'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, immediateTaskIdChanges:{changeTaskIdOnGet:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
+for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, artifactHistoryMismatch:{historyAnswer:'Different output'}, whitespaceHistoryMismatch:{answer:'  Result: 42 @someone',historyAnswer:'Result: 42 @someone'}, missingAgentHistory:{missingAgentHistory:true}, nonTextArtifact:{artifactNonText:true}, staleMatchingAgent:{staleMatchingAgent:true, staleAnswer:'New result', historyAnswer:'Result: 42 @someone', answer:'New result'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, immediateTaskIdChanges:{changeTaskIdOnGet:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
   test(`${label} is not successful and posts no comment`, async () => {
     const f = fixture('PeerTwo', opts);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
@@ -225,15 +225,15 @@ test('artifact and history normalize Unicode line separators without accepting f
   assert.equal(writes(f).length, 1);
 });
 
-for (const [label, separator] of [['CRLF', '\\r\\n'], ['CR', '\\r'], ['NEL', '\\u0085'], ['line separator', '\\u2028'], ['paragraph separator', '\\u2029']]) {
+for (const [label, separator] of [['CRLF', '\r\n'], ['CR', '\r'], ['NEL', '\u0085'], ['line separator', '\u2028'], ['paragraph separator', '\u2029']]) {
   test(`normalizes ${label} in history before artifact binding`, async () => {
-    const normalized = 'First line\\nSecond line';
+    const normalized = 'First line\nSecond line';
     const f = fixture('PeerTwo', {answer:normalized, historyAnswer:normalized, historySeparator:separator});
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
     assert.equal(writes(f).length, 1);
   });
   test(`normalizes ${label} in artifacts before history binding`, async () => {
-    const normalized = 'First line\\nSecond line';
+    const normalized = 'First line\nSecond line';
     const f = fixture('PeerTwo', {answer:normalized, historyAnswer:normalized, artifactSeparator:separator});
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
     assert.equal(writes(f).length, 1);
