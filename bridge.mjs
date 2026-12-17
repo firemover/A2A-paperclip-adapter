@@ -109,6 +109,13 @@ function taskEchoesMessage(task, message) {
     item.parts.some(part => part?.kind === 'text' && part.text === message.parts[0].text));
 }
 
+function taskBindsAnswerToHistory(task, rawAnswer) {
+  const normalized = rawAnswer.replace(/\r\n?/g, '\n');
+  return Array.isArray(task?.history) && task.history.some(item => item?.role === 'agent' && Array.isArray(item.parts) &&
+    item.parts.filter(part => part?.kind === 'text' && typeof part.text === 'string')
+      .map(part => part.text).join('\n').replace(/\r\n?/g, '\n') === normalized);
+}
+
 function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = loadBinding, gate = dispatchState(), delay = wait, deadlineMs = 300000} = {}) {
   const peer = normalizePeerProfile(profile);
   const fingerprint = peerFingerprint(peer);
@@ -228,14 +235,18 @@ function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = load
         if (!terminalStates.has(taskState)) reject('A2A returned an unsupported or missing task state');
         if (taskState !== 'completed') reject(`A2A task ended without a completed answer (${taskState})`);
         if (!taskEchoesMessage(task, requestMessage)) reject('A2A Task history does not echo the dispatched message ID and text; cannot bind this result to the request');
-        const answer = (Array.isArray(task?.artifacts) ? task.artifacts : []).flatMap(a => Array.isArray(a?.parts) ? a.parts : [])
-          .filter(part => part?.kind === 'text' && typeof part.text === 'string').map(part => part.text).join('\n').trim();
+        const rawAnswer = (Array.isArray(task?.artifacts) ? task.artifacts : []).flatMap(a => Array.isArray(a?.parts) ? a.parts : [])
+          .filter(part => part?.kind === 'text' && typeof part.text === 'string').map(part => part.text).join('\n');
+        const answer = rawAnswer.trim();
         const normalizedAnswer = answer.replace(/\r\n?/g, '\n').trim();
         const isReceiptOnly = answer === text || answer === `${notice}\n\n${text}` || /^pong[.!]?$/i.test(answer) ||
           peer.receiptTexts.some(receipt => normalizedAnswer === receipt.replace(/\r\n?/g, '\n').trim()) ||
           peer.receiptPrefixes.some(prefix => normalizedAnswer.startsWith(prefix.replace(/\r\n?/g, '\n').trim()));
         if (!answer || answer.length > 24000 || isReceiptOnly) {
           reject('A2A did not return a bounded, nonempty completed answer distinct from an echo, pong, or configured receipt');
+        }
+        if (!taskBindsAnswerToHistory(task, rawAnswer)) {
+          reject('A2A Task artifacts do not exactly match an agent text message in this task history; cannot bind the published answer');
         }
         const destination = await local();
         verifyIssue(destination);
