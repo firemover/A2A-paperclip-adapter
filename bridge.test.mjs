@@ -19,7 +19,7 @@ const peerProfiles = {
   PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get'},
   PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.'], receiptPrefixes:['Task accepted:']},
 };
-function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', historyAnswer = answer, missingAgentHistory = false, issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
+function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', historyAnswer = answer, missingAgentHistory = false, staleMatchingAgent = false, artifactNonText = false, mixedNewlines = false, issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
   const id = name === 'PeerOne' ? PeerOne : PeerTwo;
   const context = { issueId, wakeReason: notAssigned ? 'issue_commented' : 'issue_assigned' };
   const controller = new AbortController();
@@ -32,8 +32,11 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', his
   let dispatchedMessage;
   const history = () => [
     unlinkedTask ? {...dispatchedMessage, messageId:'other-message'} : dispatchedMessage,
+    ...(staleMatchingAgent ? [{role:'agent', messageId:'old-reply', parts:[{kind:'text', text:historyAnswer}]}] : []),
     ...(!noAnswer && !missingAgentHistory ? [{role:'agent', messageId:'reply-1', parts:[{kind:'text', text:historyAnswer}]}] : []),
   ];
+  const artifactText = mixedNewlines ? 'First line\u2028Second line' : (echo ? brief : answer);
+  const artifactParts = artifactNonText ? [{kind:'text', text:artifactText}, {kind:'file', file:{name:'answer.txt'}}] : [{kind:'text', text:artifactText}];
   const fetcher = async (url, opts) => {
     calls.push({url, opts});
     const data = opts.body ? JSON.parse(opts.body) : undefined;
@@ -64,7 +67,7 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', his
     if (state === 'working' && data.method === 'message/send') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state}}});
     if (foreverWorking && data.method === 'tasks/get') return Response.json({jsonrpc:'2.0', id:data.id, result:{id:'t1', status:{state:'working'}}});
     const responseTaskId = changeTaskIdOnGet && data.method === 'tasks/get' ? 'alien' : foreignTask ? 'alien' : 't1';
-    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:responseTaskId, status:{state:state === 'working' ? 'completed' : state}, history:history(), artifacts:[{parts:[{kind:'text',text:echo ? brief : answer}]}]}});
+    return Response.json({jsonrpc:'2.0', id:data.id, result:{id:responseTaskId, status:{state:state === 'working' ? 'completed' : state}, history:history(), artifacts:[{parts:artifactParts}]}});
   };
   let reserved = false;
   let approvals = 0;
@@ -90,7 +93,7 @@ for (const name of ['PeerOne','PeerTwo']) test(`${name}: checkout, dispatch once
   assert.match(writes(f)[0].opts.body, /Brief SHA-256: [a-f0-9]{64}/);
   assert.equal(writes(f)[0].opts.headers.Authorization, 'Bearer ' + fixtureKey);
 });
-for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, artifactHistoryMismatch:{historyAnswer:'Different output'}, whitespaceHistoryMismatch:{answer:'  Result: 42 @someone',historyAnswer:'Result: 42 @someone'}, missingAgentHistory:{missingAgentHistory:true}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, immediateTaskIdChanges:{changeTaskIdOnGet:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
+for (const [label, opts] of Object.entries({empty:{answer:''}, echo:{echo:true}, pong:{answer:'pong'}, exactReceipt:{answer:'Task accepted.'}, dynamicReceipt:{answer:'Task accepted: What is 29 + 13?'}, artifactHistoryMismatch:{historyAnswer:'Different output'}, whitespaceHistoryMismatch:{answer:'  Result: 42 @someone',historyAnswer:'Result: 42 @someone'}, missingAgentHistory:{missingAgentHistory:true}, nonTextArtifact:{artifactNonText:true}, staleMatchingAgent:{staleMatchingAgent:true, historyAnswer:'Result: 42 @someone', answer:'New result'}, badRpc:{rpcError:true}, foreign:{state:'working',foreignTask:true}, unlinkedImmediateTask:{foreignTask:true,unlinkedTask:true}, immediateTaskIdChanges:{changeTaskIdOnGet:true}, failed:{state:'failed'}, canceled:{state:'canceled'}, inputRequired:{state:'input-required'}, unknownState:{state:'unknown'}})) {
   test(`${label} is not successful and posts no comment`, async () => {
     const f = fixture('PeerTwo', opts);
     assert.equal((await f.adapter.execute(f.ctx)).exitCode, 1);
@@ -211,6 +214,12 @@ test('an answer sharing a configured receipt phrase is not rejected by prefix', 
 
 test('artifact and agent-history text may differ only in newline convention', async () => {
   const f = fixture('PeerTwo', {answer:'First line\nSecond line', historyAnswer:'First line\r\nSecond line'});
+  assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
+  assert.equal(writes(f).length, 1);
+});
+
+test('artifact and history normalize Unicode line separators without accepting files', async () => {
+  const f = fixture('PeerTwo', {answer:'First line\nSecond line', historyAnswer:'First line\nSecond line', mixedNewlines:true});
   assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
   assert.equal(writes(f).length, 1);
 });
