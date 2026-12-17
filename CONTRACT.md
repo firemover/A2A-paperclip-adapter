@@ -8,7 +8,8 @@
 
 - `name` — отображаемое имя;
 - `adapterType` — уникальный идентификатор внешнего Paperclip adapter (`continuum_*`);
-- `endpoint` — зафиксированный абсолютный HTTP(S) URL; удалённый endpoint обязан использовать HTTPS, HTTP допустим только для loopback;
+- `endpoint` — зафиксированный абсолютный HTTP(S) URL вызова; удалённый endpoint обязан использовать HTTPS, HTTP допустим только для loopback;
+- `cardEndpoint` — необязательный зафиксированный URL, который peer публикует в Agent Card, если транспортный прокси меняет адрес; по умолчанию равен `endpoint`;
 - `expectedCardName` — ожидаемое `name` в Agent Card; card также должна заявлять тот же `url`, `preferredTransport: JSONRPC` и `protocolVersion: 0.3` (это согласованность полей, не криптографическое удостоверение);
 - `bindingKey` — ключ UUID агента в локальном `binding.local.json`;
 - `protocolProfile` — только локально определённый профиль `a2a-0.3-jsonrpc-message-send-tasks-get`;
@@ -31,7 +32,7 @@
 
 Повтор `message/send` может создать дублирующую работу. Пакет сохраняет локальную резервацию до сетевого вызова и не запускает повтор автоматически после таймаута, отмены или неоднозначного ответа. Оператор должен сверить журнал dispatch, состояние peer task и наличие комментария до нового поручения.
 
-Одобрение и reservation связаны с fingerprint нормализованного recipient profile, включая профильное имя, endpoint, ожидаемое имя карточки, protocol, binding key, `receiptTexts` и `receiptPrefixes`. Изменение любого из этих полей отзывает прежнее одобрение. Agent Card проверяется по заявленным `name`, `url`, `preferredTransport: JSONRPC` и `protocolVersion: 0.3`; это сверка со статической конфигурацией, не криптографическое удостоверение получателя.
+Одобрение и reservation связаны с fingerprint нормализованного recipient profile, включая профильное имя, endpoint, `cardEndpoint`, ожидаемое имя карточки, protocol, binding key, `receiptTexts` и `receiptPrefixes`. Изменение любого из этих полей отзывает прежнее одобрение. Agent Card проверяется по заявленным `name`, `url`, `preferredTransport: JSONRPC` и `protocolVersion: 0.3`; это сверка со статической конфигурацией, не криптографическое удостоверение получателя.
 
 ## Точная граница профиля и неподтверждённые случаи
 
