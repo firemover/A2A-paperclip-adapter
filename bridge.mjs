@@ -123,7 +123,7 @@ function normalizeLineEndings(text) {
 
 function textParts(parts) {
   if (!Array.isArray(parts) || parts.some(part => part?.kind !== 'text' || typeof part.text !== 'string')) return null;
-  return parts.map(part => part.text).join('\n');
+  return parts.map(part => normalizeLineEndings(part.text)).join('\n');
 }
 
 function taskBindsAnswerToHistory(task, rawAnswer) {
