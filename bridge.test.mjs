@@ -19,7 +19,7 @@ const peerProfiles = {
   PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get'},
   PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.'], receiptPrefixes:['Task accepted:']},
 };
-function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', historyAnswer = answer, staleAnswer = answer, historySeparator = '', artifactSeparator = '', missingAgentHistory = false, staleMatchingAgent = false, artifactNonText = false, mixedNewlines = false, issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
+function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', historyAnswer = answer, staleAnswer = answer, historySeparator = '', artifactSeparator = '', historyParts = null, artifactPartsOverride = null, missingAgentHistory = false, staleMatchingAgent = false, artifactNonText = false, mixedNewlines = false, issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
   const id = name === 'PeerOne' ? PeerOne : PeerTwo;
   const context = { issueId, wakeReason: notAssigned ? 'issue_commented' : 'issue_assigned' };
   const controller = new AbortController();
@@ -33,11 +33,11 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', his
   const history = () => [
     unlinkedTask ? {...dispatchedMessage, messageId:'other-message'} : dispatchedMessage,
     ...(staleMatchingAgent ? [{role:'agent', messageId:'old-reply', parts:[{kind:'text', text:staleAnswer}]}] : []),
-    ...(!noAnswer && !missingAgentHistory ? [{role:'agent', messageId:'reply-1', parts:[{kind:'text', text:historyAnswer.replace('\n', historySeparator || '\n')}]}] : []),
+    ...(!noAnswer && !missingAgentHistory ? [{role:'agent', messageId:'reply-1', parts:historyParts ?? [{kind:'text', text:historyAnswer.replace('\n', historySeparator || '\n')}]}] : []),
   ];
   const artifactBase = mixedNewlines ? 'First line\nSecond line' : (echo ? brief : answer);
   const artifactText = artifactBase.replace('\n', mixedNewlines ? '\u2028' : (artifactSeparator || '\n'));
-  const artifactParts = artifactNonText ? [{kind:'text', text:artifactText}, {kind:'file', file:{name:'answer.txt'}}] : [{kind:'text', text:artifactText}];
+  const artifactParts = artifactPartsOverride ?? (artifactNonText ? [{kind:'text', text:artifactText}, {kind:'file', file:{name:'answer.txt'}}] : [{kind:'text', text:artifactText}]);
   const fetcher = async (url, opts) => {
     calls.push({url, opts});
     const data = opts.body ? JSON.parse(opts.body) : undefined;
@@ -405,4 +405,30 @@ test('a confirmed comment ID is success even if Paperclip normalizes its body', 
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 0, r.errorMessage);
   assert.equal(r.resultJson.commentId, 'c1');
+});
+
+for (const [label, opts] of Object.entries({
+ leadingHistory:{answer:'Result: 42', historyAnswer:'  Result: 42'},
+ trailingHistory:{answer:'Result: 42', historyAnswer:'Result: 42  '},
+ leadingArtifact:{answer:'  Result: 42', historyAnswer:'Result: 42'},
+ trailingArtifact:{answer:'Result: 42  ', historyAnswer:'Result: 42'},
+ blank:{answer:'   ',historyAnswer:'   '},
+ crBoundaryHistory:{answer:'A\nB',historyParts:[{kind:'text',text:'A\r'},{kind:'text',text:'B'}]},
+ crBoundaryArtifact:{historyAnswer:'A\nB',artifactPartsOverride:[{kind:'text',text:'A\r'},{kind:'text',text:'B'}]},
+})) test(`inverse ${label} must not publish`, async () => {
+ const f=fixture('PeerTwo',opts); const r=await f.adapter.execute(f.ctx);
+ assert.equal(r.exitCode,1, r.errorMessage); assert.equal(writes(f).length,0);
+});
+
+for (const [label, opts] of Object.entries({
+  crHistoryMatch:{answer:'A\n\nB',historyParts:[{kind:'text',text:'A\r'},{kind:'text',text:'B'}]},
+  crArtifactMatch:{historyAnswer:'A\n\nB',artifactPartsOverride:[{kind:'text',text:'A\r'},{kind:'text',text:'B'}]},
+  emptyPartMatch:{historyAnswer:'A\n\nB',artifactPartsOverride:[{kind:'text',text:'A'},{kind:'text',text:''},{kind:'text',text:'B'}]},
+})) test(`part boundaries ${label} publish a matching answer`, async () => {
+  const f=fixture('PeerTwo',opts); const r=await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode,0, r.errorMessage); assert.equal(writes(f).length,1);
+});
+test('empty part separator cannot disappear', async () => {
+  const f=fixture('PeerTwo',{historyAnswer:'A\nB',artifactPartsOverride:[{kind:'text',text:'A'},{kind:'text',text:''},{kind:'text',text:'B'}]});
+  assert.equal((await f.adapter.execute(f.ctx)).exitCode,1); assert.equal(writes(f).length,0);
 });
