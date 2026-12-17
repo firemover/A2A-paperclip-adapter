@@ -3,7 +3,7 @@
 ## 1. Verified baseline
 
 - [x] 1.1 Fix multipart text comparison and add CR boundary regression tests; commit `b1c8bdc9ada5e587fb8ef8c597004d2836e84512` published to private `main`; later design commit is `34d0b68ae0e1cfeffeed1dd9b083550dfa9a4d9f`.
-- [x] 1.2 Executor ran local `node --test` 68/68 and `openspec validate fix-part-boundaries --strict`; Ark read the exact commit and confirmed the code change but did not run tests (no Node in her container).
+- [x] 1.2 Executor ran local `node --test` 68/68 and `openspec validate fix-part-boundaries --strict`; Ark read the exact commit, confirmed the code change, and independently ran the same suite: run `run-20261217T204829756292Z-d2268a6b`, Node v22.24.0, 68/68 passed, plus `openspec validate --strict fix-part-boundaries` valid.
 - [x] 1.3 Record that live Paperclip installation and end-to-end execution were not re-run on this version.
 
 ## 2. Product capability specification
