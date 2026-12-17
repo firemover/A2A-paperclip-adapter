@@ -10,14 +10,14 @@
 
 - [x] 2.1 Document current gaps and explicit boundaries in proposal/spec/design.
 - [ ] 2.2 Verify installed Paperclip adapter context fields for `issue_commented` wake (read installed source and evidence, no live changes).
-- [ ] 2.3 Define and review with Ark a capability handshake or static profile fields for sessions, cancellation, input-required and attachments; specify fail-closed behavior for unsupported peers.
-- [ ] 2.4 Design durable peer transport (unit/service outside `/tmp`, host restart verification) as deployment work, separate from adapter code.
+- [ ] 2.3 Define and review with Ark a capability handshake or static profile fields for sessions, cancellation, input-required and attachments; specify fail-closed behavior for unsupported peers. Any change to Ark's process or boot for this requires Ark's separate consent.
+- [ ] 2.4 Design durable peer transport (persistent process/service listening inside the network namespace or a proxy in the same namespace, host firewall, verified by a real host/container restart, not `/tmp`) as deployment work, separate from adapter code. Ark's separate consent is required for any change to her process or bind.
 
 ## 3. Implementation stages
 
 - [ ] 3.1 Implement a bounded comment-response wake if and only if verified against live Paperclip context; add mock and live tests.
 - [ ] 3.2 Implement any supported lifecycle capability from 2.3 with peer and Paperclip live tests, keeping approval, reservation and result binding invariants.
-- [ ] 3.3 Define authority limits for Paperclip API callbacks and secrets; implement only with explicit scope and review.
+- [ ] 3.3 Define authority limits for Paperclip API callbacks and secrets; implement only with explicit scope and review; never place a Paperclip JWT in the peer process.
 - [ ] 3.4 Re-run full mock suite, OpenSpec validation, and independent Ark review on the exact final SHA.
 
 ## 4. Publication
