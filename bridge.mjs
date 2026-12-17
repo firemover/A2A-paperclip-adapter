@@ -109,11 +109,21 @@ function taskEchoesMessage(task, message) {
     item.parts.some(part => part?.kind === 'text' && part.text === message.parts[0].text));
 }
 
+function normalizeLineEndings(text) {
+  return text.replace(/\r\n?/g, '\n').replace(/[\u0085\u2028\u2029]/g, '\n');
+}
+
+function textParts(parts) {
+  if (!Array.isArray(parts) || parts.some(part => part?.kind !== 'text' || typeof part.text !== 'string')) return null;
+  return parts.map(part => part.text).join('\n');
+}
+
 function taskBindsAnswerToHistory(task, rawAnswer) {
-  const normalized = rawAnswer.replace(/\r\n?/g, '\n');
-  return Array.isArray(task?.history) && task.history.some(item => item?.role === 'agent' && Array.isArray(item.parts) &&
-    item.parts.filter(part => part?.kind === 'text' && typeof part.text === 'string')
-      .map(part => part.text).join('\n').replace(/\r\n?/g, '\n') === normalized);
+  const normalized = normalizeLineEndings(rawAnswer);
+  const agents = Array.isArray(task?.history) ? task.history.filter(item => item?.role === 'agent') : [];
+  const last = agents.at(-1);
+  const historyText = textParts(last?.parts);
+  return historyText !== null && normalizeLineEndings(historyText) === normalized;
 }
 
 function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = loadBinding, gate = dispatchState(), delay = wait, deadlineMs = 300000} = {}) {
@@ -235,13 +245,15 @@ function buildAdapter(profile, {fetcher = globalThis.fetch, bindingLoader = load
         if (!terminalStates.has(taskState)) reject('A2A returned an unsupported or missing task state');
         if (taskState !== 'completed') reject(`A2A task ended without a completed answer (${taskState})`);
         if (!taskEchoesMessage(task, requestMessage)) reject('A2A Task history does not echo the dispatched message ID and text; cannot bind this result to the request');
-        const rawAnswer = (Array.isArray(task?.artifacts) ? task.artifacts : []).flatMap(a => Array.isArray(a?.parts) ? a.parts : [])
-          .filter(part => part?.kind === 'text' && typeof part.text === 'string').map(part => part.text).join('\n');
+        const artifacts = Array.isArray(task?.artifacts) ? task.artifacts : [];
+        const artifactParts = artifacts.flatMap(a => Array.isArray(a?.parts) ? a.parts : null);
+        if (artifactParts.some(parts => parts === null)) reject('A2A returned an artifact with no parts');
+        const rawAnswer = textParts(artifactParts.flat()) ?? reject('A2A returned unsupported non-text artifact parts');
         const answer = rawAnswer.trim();
-        const normalizedAnswer = answer.replace(/\r\n?/g, '\n').trim();
+        const normalizedAnswer = normalizeLineEndings(answer).trim();
         const isReceiptOnly = answer === text || answer === `${notice}\n\n${text}` || /^pong[.!]?$/i.test(answer) ||
-          peer.receiptTexts.some(receipt => normalizedAnswer === receipt.replace(/\r\n?/g, '\n').trim()) ||
-          peer.receiptPrefixes.some(prefix => normalizedAnswer.startsWith(prefix.replace(/\r\n?/g, '\n').trim()));
+          peer.receiptTexts.some(receipt => normalizedAnswer === normalizeLineEndings(receipt).trim()) ||
+          peer.receiptPrefixes.some(prefix => normalizedAnswer.startsWith(normalizeLineEndings(prefix).trim()));
         if (!answer || answer.length > 24000 || isReceiptOnly) {
           reject('A2A did not return a bounded, nonempty completed answer distinct from an echo, pong, or configured receipt');
         }
