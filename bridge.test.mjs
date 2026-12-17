@@ -19,7 +19,7 @@ const peerProfiles = {
   PeerOne: {name:'Peer One', adapterType:'continuum_peer_one', endpoint:'http://127.0.0.1:18810/', expectedCardName:'Peer One', bindingKey:'PeerOne', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get'},
   PeerTwo: {name:'Peer Two', adapterType:'continuum_peer_two', endpoint:'http://127.0.0.1:18811/', expectedCardName:'Peer Two', bindingKey:'PeerTwo', protocolProfile:'a2a-0.3-jsonrpc-message-send-tasks-get', receiptTexts:['Task accepted.'], receiptPrefixes:['Task accepted:']},
 };
-function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', historyAnswer = answer, missingAgentHistory = false, staleMatchingAgent = false, artifactNonText = false, mixedNewlines = false, issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
+function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', historyAnswer = answer, staleAnswer = answer, historySeparator = '', artifactSeparator = '', missingAgentHistory = false, staleMatchingAgent = false, artifactNonText = false, mixedNewlines = false, issue = {}, prior = [], echo = false, foreignTask = false, unlinkedTask = false, changeTaskIdOnGet = false, rpcError = false, notAssigned = false, rejectPublish = false, approve = true, changed = false, changeWhileWorking = false, revokeWhileWorking = false, hang = false, noAnswer = false, badCard = false, badCardUrl = false, badCardProtocol = false, foreverWorking = false, changedCommentBody = false, deadlineMs = 300000} = {}){
   const id = name === 'PeerOne' ? PeerOne : PeerTwo;
   const context = { issueId, wakeReason: notAssigned ? 'issue_commented' : 'issue_assigned' };
   const controller = new AbortController();
@@ -32,10 +32,11 @@ function fixture(name, {state = 'completed', answer = 'Result: 42 @someone', his
   let dispatchedMessage;
   const history = () => [
     unlinkedTask ? {...dispatchedMessage, messageId:'other-message'} : dispatchedMessage,
-    ...(staleMatchingAgent ? [{role:'agent', messageId:'old-reply', parts:[{kind:'text', text:historyAnswer}]}] : []),
-    ...(!noAnswer && !missingAgentHistory ? [{role:'agent', messageId:'reply-1', parts:[{kind:'text', text:historyAnswer}]}] : []),
+    ...(staleMatchingAgent ? [{role:'agent', messageId:'old-reply', parts:[{kind:'text', text:staleAnswer}]}] : []),
+    ...(!noAnswer && !missingAgentHistory ? [{role:'agent', messageId:'reply-1', parts:[{kind:'text', text:historyAnswer.replace('\n', historySeparator || '\n')}]}] : []),
   ];
-  const artifactText = mixedNewlines ? 'First line\u2028Second line' : (echo ? brief : answer);
+  const artifactBase = mixedNewlines ? 'First line\nSecond line' : (echo ? brief : answer);
+  const artifactText = artifactBase.replace('\n', mixedNewlines ? '\u2028' : (artifactSeparator || '\n'));
   const artifactParts = artifactNonText ? [{kind:'text', text:artifactText}, {kind:'file', file:{name:'answer.txt'}}] : [{kind:'text', text:artifactText}];
   const fetcher = async (url, opts) => {
     calls.push({url, opts});
@@ -223,6 +224,21 @@ test('artifact and history normalize Unicode line separators without accepting f
   assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
   assert.equal(writes(f).length, 1);
 });
+
+for (const [label, separator] of [['CRLF', '\\r\\n'], ['CR', '\\r'], ['NEL', '\\u0085'], ['line separator', '\\u2028'], ['paragraph separator', '\\u2029']]) {
+  test(`normalizes ${label} in history before artifact binding`, async () => {
+    const normalized = 'First line\\nSecond line';
+    const f = fixture('PeerTwo', {answer:normalized, historyAnswer:normalized, historySeparator:separator});
+    assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
+    assert.equal(writes(f).length, 1);
+  });
+  test(`normalizes ${label} in artifacts before history binding`, async () => {
+    const normalized = 'First line\\nSecond line';
+    const f = fixture('PeerTwo', {answer:normalized, historyAnswer:normalized, artifactSeparator:separator});
+    assert.equal((await f.adapter.execute(f.ctx)).exitCode, 0);
+    assert.equal(writes(f).length, 1);
+  });
+}
 
 test('terminal no_answer is a visible failure without retry or comment', async () => {
   const f = fixture('PeerOne', {noAnswer:true});
