@@ -660,12 +660,19 @@ export function createA2AAdapter({
         });
       }
 
-      // Check wake trigger policy — ignore internal watchdog wakes (e.g. issue_disposition_repair)
+      // Wake policy. A filtered wake is a no-op: exit 0, no A2A call, and an
+      // EMPTY summary. Paperclip's heartbeat finalizer publishes a non-empty
+      // resultJson.summary as an issue comment (legacy_adapter_summary_compatibility).
+      // The reason stays in the run log via onLog, never on the issue thread.
+      const ignoredWake = (mode) => {
+        log(`[a2a] No external work: wakeReason "${wakeReason}" ignored in ${mode} mode`);
+        return makeResult(0, '');
+      };
       if (config.wakeMode === 'assigned_only' && wakeReason !== 'issue_assigned') {
-        return makeResult(0, `No external work: wakeReason "${wakeReason}" ignored in assigned_only mode`);
+        return ignoredWake('assigned_only');
       }
       if (config.wakeMode === 'issues' && !ISSUE_WAKE_REASONS.has(wakeReason) && !(wakeReason === 'manual' && issueId)) {
-        return makeResult(0, `No external work: wakeReason "${wakeReason}" ignored in issues mode`);
+        return ignoredWake('issues');
       }
 
       let activeTaskId = null;
