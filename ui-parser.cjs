@@ -27,6 +27,32 @@ function parseStdoutLine(line, ts) {
       return [{ kind: "assistant", ts, text, delta: eventType === "artifact" && Boolean(data.append) }];
     }
 
+    if (eventType === "tool_call") {
+      return [{
+        kind: "tool_call",
+        ts,
+        name: asString(data.name) || "paperclip.action",
+        input: data.input ?? {},
+        toolUseId: asString(data.toolUseId) || undefined,
+      }];
+    }
+
+    if (eventType === "tool_result") {
+      return [{
+        kind: "tool_result",
+        ts,
+        toolUseId: asString(data.toolUseId) || "action",
+        toolName: asString(data.toolName) || "paperclip.action",
+        content: asString(data.content),
+        isError: Boolean(data.isError),
+      }];
+    }
+
+    if (eventType === "thinking") {
+      const text = asString(data.text);
+      return text ? [{ kind: "thinking", ts, text }] : [];
+    }
+
     if (eventType === "status") {
       const state = asString(data.state) || "unknown";
       const detail = asString(data.text);

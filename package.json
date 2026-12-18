@@ -1,6 +1,6 @@
 {
   "name": "paperclip-a2a-adapter",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Universal Paperclip external adapter for any AI agent supporting the Agent2Agent (A2A) protocol, built on the Continuum adapter foundation",
   "type": "module",
   "license": "MIT",
@@ -12,6 +12,7 @@
     "./ui-parser": "./ui-parser.cjs",
     "./a2a-adapter": "./a2a-adapter.mjs",
     "./a2a-client": "./a2a-client.mjs",
+    "./paperclip-bridge": "./paperclip-bridge.mjs",
     "./bridge": "./bridge.mjs",
     "./dispatch-state": "./dispatch-state.mjs"
   },

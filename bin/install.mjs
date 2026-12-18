@@ -74,6 +74,7 @@ Connect / Probe Options:
   --transport <mode>      auto | streaming | polling (default: auto)
   --session <strategy>    issue | agent | run (default: issue)
   --wake <mode>           issues | assigned_only | all (default: issues)
+  --access-mode <mode>    actions | full_api | text_only (default: actions)
   --allow-http            Allow plain HTTP for non-loopback endpoints (dev only)
 
 Examples:
@@ -303,6 +304,7 @@ async function cmdConnect(args) {
     transportMode: args.transport || 'auto',
     sessionStrategy: args.session || 'issue',
     wakeMode: args.wake || 'issues',
+    paperclipAccessMode: args['access-mode'] || 'actions',
     ...(args['allow-http'] ? { allowInsecureRemoteHttp: true } : {}),
   };
 
