@@ -68,12 +68,14 @@ node bin/install.mjs doctor --paperclip http://127.0.0.1:3100
   - **A2A v0.3 JSON-RPC** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) и **A2A v1.0 JSON-RPC** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) с автоопределением и fallback;
   - **SSE-стриминг** (`message/stream`), если поддерживается пиром, с автоматическим откатом на `message/send` + `tasks/get` polling;
   - поддержка как `Task` (`artifacts`, `status.message`, `history`), так и прямых синхронных `Message`.
-- **Полный жизненный цикл Paperclip**:
-  - `issue_assigned` — checkout задачи, отправка задания, публикация ответа, перевод статуса в `in_review` (настраивается);
-  - `issue_commented` / `issue_mentioned` / `issue_reopened_via_comment` — продолжение диалога по сохранённому `contextId` (`sessionCodec`) с защитой от зацикливания на собственные комментарии;
-  - `input-required` — публикация уточняющего вопроса в задаче с сохранением сессии;
-  - отмена (`tasks/cancel`) при остановке запуска в Paperclip;
-  - live-транскрипт в UI Paperclip через `./ui-parser` (`ui-parser.cjs`).
+- **Полный жизненный цикл и все возможности Paperclip (`v0.3.0`)**:
+  - **Instructions Bundle (`AGENTS.md`)** (`supportsInstructionsBundle: true`) — нативный редактор инструкций агента в UI Paperclip;
+  - **Paperclip Skills Catalog** (`listSkills` / `syncSkills`, `mode: "ephemeral"`) — инъекция назначенных скиллов в каждый запуск A2A;
+  - **Полный контекст компании** — карточка задачи, последние комментарии треда, документы задачи, work products, команда (`agents`), проекты (`projects`), цели (`goals`) и очередь задач при heartbeat;
+  - **Paperclip Actions (`paperclipAccessMode: "actions"`, по умолчанию)** — любой A2A-агент может создавать подзадачи (`create_subtask`), писать документы (`upsert_document`), добавлять work products (`create_work_product`), менять статус/приоритет/исполнителя (`update_issue`), комментировать другие задачи (`comment_issue`) и запрашивать одобрения (`request_approval`) через ```` ```paperclip-actions ```` или A2A `DataPart` — с отображением каждого действия как `tool_call`/`tool_result` в транскрипте UI;
+  - **Прямой доступ к Paperclip API + MCP (`paperclipAccessMode: "full_api"`)** — для доверенных автономных A2A-агентов (например, Ouroboros): передаёт run-scoped API-токен и `runtimeMcp` серверы для прямых вызовов любого эндпоинта Paperclip;
+  - **Хук найма (`onHireApproved`)** и **отчётность токенов/стоимости (`onUsage`, `costUsd`, `model`)** для дашборда бюджетов Paperclip;
+  - `issue_assigned`, `issue_commented` / `issue_mentioned` (с сохранением `contextId` через `sessionCodec`), `input-required`, отмена (`tasks/cancel`) и live-транскрипт (`ui-parser.cjs`).
 - **Безопасность**:
   - JWT Paperclip (`ctx.authToken`) никогда не отправляется внешнему A2A-агенту;
   - поддержка `none`, `bearer`, `basic`, `api_key`;

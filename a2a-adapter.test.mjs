@@ -67,6 +67,7 @@ function makeFixture({
     calls.push({ url: urlStr, method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body });
 
     if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}`) {
+      if (opts.method === 'PATCH') return Response.json({ ...issue, ...JSON.parse(opts.body) });
       return Response.json(issue);
     }
     if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}/checkout`) {
@@ -79,6 +80,36 @@ function makeFixture({
       const parsed = JSON.parse(opts.body);
       return Response.json({ id: 'comment-1', body: parsed.body });
     }
+    if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}/documents`) {
+      return Response.json([]);
+    }
+    if (urlStr.startsWith(`http://127.0.0.1:3100/api/issues/${ISSUE_ID}/documents/`)) {
+      return Response.json({ key: urlStr.split('/').at(-1), latestRevisionNumber: 1 });
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}/work-products`) {
+      return opts.method === 'POST' ? Response.json({ id: 'wp-1', ...JSON.parse(opts.body) }) : Response.json([]);
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/agents`) {
+      return Response.json([
+        { id: AGENT_ID, name: 'TestA2A', role: 'engineer', status: 'idle' },
+        { id: OTHER_AGENT_ID, name: 'ReviewerBot', role: 'qa', status: 'idle' },
+      ]);
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/projects`) {
+      return Response.json([{ id: 'proj-1', name: 'Core Platform', status: 'active' }]);
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/goals`) {
+      return Response.json([{ id: 'goal-1', title: 'Ship A2A', status: 'active' }]);
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/issues` && opts.method === 'POST') {
+      return Response.json({ id: 'sub-1', identifier: 'CON-99', ...JSON.parse(opts.body) });
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/approvals` && opts.method === 'POST') {
+      return Response.json({ id: 'appr-1', ...JSON.parse(opts.body) });
+    }
+    if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}/approvals` && opts.method === 'POST') {
+      return Response.json({ ok: true });
+    }
     if (urlStr.endsWith('/.well-known/agent-card.json')) {
       if (cardOnLegacyPath) return new Response('Not Found', { status: 404 });
       return Response.json(card);
@@ -87,10 +118,12 @@ function makeFixture({
       return Response.json(card);
     }
 
-    // A2A JSON-RPC endpoint — assert Paperclip JWT is NEVER leaked
-    const headerValues = Object.values(opts.headers || {}).join(' ');
-    assert.doesNotMatch(headerValues, new RegExp(PAPERCLIP_JWT));
-    assert.doesNotMatch(String(opts.body || ''), new RegExp(PAPERCLIP_JWT));
+    // A2A JSON-RPC endpoint — assert Paperclip JWT is NEVER leaked unless full_api is explicitly enabled
+    if (config.paperclipAccessMode !== 'full_api') {
+      const headerValues = Object.values(opts.headers || {}).join(' ');
+      assert.doesNotMatch(headerValues, new RegExp(PAPERCLIP_JWT));
+      assert.doesNotMatch(String(opts.body || ''), new RegExp(PAPERCLIP_JWT));
+    }
 
     const rpc = JSON.parse(opts.body);
     if (a2aHandler) return a2aHandler(rpc, opts);
@@ -478,4 +511,118 @@ test('minimal A2A reference server works end-to-end with CLI probe and SSE strea
   assert.equal(r1.exitCode, 0, r1.errorMessage);
   assert.ok(r1.sessionParams?.contextId);
   assert.match(comments[0].body, /turn 1.*Hello minimal server/s);
+});
+
+test('executes paperclip-actions (subtask, document, work product, status, approval) and reports usage/cost', async () => {
+  const usageReceipts = [];
+  const f = makeFixture({
+    a2aHandler: (rpc) => Response.json({
+      jsonrpc: '2.0',
+      id: rpc.id,
+      result: {
+        id: 't-act',
+        contextId: 'ctx-act',
+        status: { state: 'completed' },
+        metadata: { usage: { inputTokens: 1200, outputTokens: 350 }, costUsd: 0.0042, model: 'test-model', provider: 'test-provider' },
+        artifacts: [{
+          parts: [{
+            kind: 'text',
+            text: [
+              'Architecture analysis complete. Created subtask and spec document.',
+              '```paperclip-actions',
+              JSON.stringify([
+                { action: 'create_subtask', title: 'Review spec', description: 'Check edge cases', assignee: 'ReviewerBot' },
+                { action: 'upsert_document', key: 'spec', title: 'A2A Spec', body: '# Spec\nAll good.' },
+                { action: 'create_work_product', title: 'Architecture Doc', type: 'document', url: 'https://example.com/spec' },
+                { action: 'request_approval', title: 'Approve rollout', payload: { env: 'prod' } },
+                { action: 'update_issue', status: 'done', priority: 'high' },
+              ]),
+              '```',
+            ].join('\n'),
+          }],
+        }],
+      },
+    }),
+  });
+  f.ctx.onUsage = async (r) => usageReceipts.push(r);
+
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(r.usage.inputTokens, 1200);
+  assert.equal(r.usage.outputTokens, 350);
+  assert.equal(r.costUsd, 0.0042);
+  assert.equal(usageReceipts.length, 1);
+  assert.equal(r.resultJson.actions.length, 5);
+  assert.ok(r.resultJson.actions.every(a => a.ok));
+
+  // Verify ReviewerBot name was resolved to OTHER_AGENT_ID
+  const subtaskCall = f.calls.find(c => c.url === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/issues` && c.method === 'POST');
+  assert.equal(JSON.parse(subtaskCall.body).assigneeAgentId, OTHER_AGENT_ID);
+  assert.equal(JSON.parse(subtaskCall.body).parentId, ISSUE_ID);
+
+  // Verify document upsert
+  const docCall = f.calls.find(c => c.url?.endsWith('/documents/spec') && c.method === 'PUT');
+  assert.ok(docCall);
+
+  // Verify explicit status 'done' was not overwritten by default 'in_review'
+  const patches = f.calls.filter(c => c.url === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}` && c.method === 'PATCH');
+  assert.equal(patches.length, 1);
+  assert.equal(JSON.parse(patches[0].body).status, 'done');
+
+  // Verify fenced block was stripped from posted comment
+  const commentPost = f.calls.find(c => c.url?.endsWith('/comments') && c.method === 'POST');
+  const postedBody = JSON.parse(commentPost.body).body;
+  assert.doesNotMatch(postedBody, /paperclip-actions/);
+  assert.match(postedBody, /✓ create_subtask \(CON-99\)/);
+  assert.match(postedBody, /✓ upsert_document/);
+
+  // Verify ui-parser renders tool_call and tool_result entries
+  const ts = '2026-12-18T14:00:00Z';
+  assert.equal(parseStdoutLine('[a2a:event] type=tool_call data={"toolUseId":"pc-1","name":"paperclip.create_subtask","input":{}}', ts)[0].kind, 'tool_call');
+  assert.equal(parseStdoutLine('[a2a:event] type=tool_result data={"toolUseId":"pc-1","toolName":"paperclip.create_subtask","content":"{}","isError":false}', ts)[0].kind, 'tool_result');
+});
+
+test('full_api mode exposes run-scoped Paperclip API credentials and runtimeMcp to trusted A2A peer', async () => {
+  let receivedMeta = null;
+  const f = makeFixture({
+    config: { paperclipAccessMode: 'full_api' },
+    a2aHandler: (rpc) => {
+      receivedMeta = rpc.params.message.metadata?.paperclip;
+      return Response.json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Used live Paperclip API directly.' }] },
+      });
+    },
+  });
+  f.ctx.runtimeMcp = { getServers: () => [{ name: 'paperclip-mcp', url: 'http://127.0.0.1:3100/mcp', token: 'mcp-tok', connectionId: 'c1' }] };
+
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(receivedMeta.accessMode, 'full_api');
+  assert.equal(receivedMeta.api.authToken, PAPERCLIP_JWT);
+  assert.equal(receivedMeta.runtimeMcp[0].name, 'paperclip-mcp');
+});
+
+test('supports Paperclip skills catalog, instructions bundle, and onHireApproved hook', async () => {
+  const f = makeFixture({
+    a2aHandler: (rpc) => Response.json({
+      jsonrpc: '2.0',
+      id: rpc.id,
+      result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Welcome acknowledged!' }] },
+    }),
+  });
+  assert.equal(f.adapter.supportsInstructionsBundle, true);
+  const listed = await f.adapter.listSkills({ adapterType: 'a2a_agent', config: { paperclipRuntimeSkills: [{ key: 'research' }] } });
+  assert.equal(listed.supported, true);
+  assert.deepEqual(listed.desiredSkills, ['research']);
+
+  const synced = await f.adapter.syncSkills({ adapterType: 'a2a_agent' }, ['research', 'code-review']);
+  assert.equal(synced.entries.length, 2);
+
+  const hired = await f.adapter.onHireApproved(
+    { companyId: COMPANY_ID, agentId: AGENT_ID, agentName: 'TestA2A', adapterType: 'a2a_agent', source: 'approval', sourceId: 's1', approvedAt: '2026-12-18T00:00:00Z', message: 'Welcome aboard!' },
+    { endpoint: ENDPOINT },
+  );
+  assert.equal(hired.ok, true);
 });

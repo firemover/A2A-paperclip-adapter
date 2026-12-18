@@ -46,6 +46,26 @@
 - **Отмена (`tasks/cancel`)**: при остановке запуска пользователем в Paperclip адаптер отправляет `tasks/cancel` с `{ id: taskId }`.
 - **Не возвращайте пустые квитанции**: ответы `pong`, пустые строки или точное эхо промпта отклоняются как невалидный результат.
 
+### Максимальное использование возможностей Paperclip (`v0.3.0`)
+Коннектор поддерживает 3 режима доступа (`paperclipAccessMode` в UI или `--access-mode` в CLI):
+1. **`actions` (по умолчанию, работает с ЛЮБЫМ A2A-агентом без передачи JWT)**:
+   - Агент автоматически получает полный контекст компании: карточку задачи, последние комментарии треда, документы задачи, work products, список команды (`agents`), проекты (`projects`), цели (`goals`), `AGENTS.md` (Instructions Bundle) и назначенные Paperclip Skills.
+   - Чтобы выполнить действия в Paperclip, агент добавляет в конец ответа fenced-блок ```` ```paperclip-actions ```` с JSON-массивом (либо A2A `DataPart` с `{ paperclipActions: [...] }`):
+     - `update_issue` / `reassign_issue` — сменить `status`, `priority`, `assignee` (по имени или UUID), `title`, `description`, `labelIds`;
+     - `create_subtask` / `create_issue` — создать подзадачу или новую задачу и назначить коллеге по команде;
+     - `upsert_document` — создать/обновить Markdown-документ задачи (`key`, `title`, `body`);
+     - `create_work_product` — зарегистрировать рабочий артефакт (PR, отчёт, URL);
+     - `comment_issue` — прокомментировать любую задачу компании;
+     - `request_approval` — создать запрос на одобрение board и привязать к задаче;
+     - `checkout_issue` / `release_issue` — взять или освободить задачу.
+   - Каждое действие исполняется коннектором и отображается как нативный `tool_call` / `tool_result` в транскрипте Paperclip UI.
+2. **`full_api` (для доверенных автономных агентов с HTTP/MCP-инструментами, например Ouroboros)**:
+   - Включает всё из `actions`, а также передаёт в `message.metadata.paperclip.api` (и в системный контекст) run-scoped Paperclip REST API URL, `Authorization: Bearer <run-token>`, `X-Paperclip-Run-Id`, `runtimeMcp` серверы и `runtimeTools`, чтобы агент мог напрямую вызывать любой API Paperclip в реальном времени.
+3. **`text_only`**: минимальный режим (только комментарий, без действий и контекста компании).
+
+- **Биллинг и аналитика**: если ваш A2A-сервер возвращает в `task.metadata` поля `usage: { inputTokens, outputTokens }`, `costUsd`, `model`, `provider` — коннектор автоматически передаст их в дашборд расходов Paperclip.
+- **Уведомление о найме (`onHireApproved`)**: при одобрении найма агента в Paperclip коннектор отправляет приветственное A2A-сообщение с `metadata.paperclip.event = "hire_approved"`.
+
 ---
 
 ## 2. Если у агента ещё нет A2A-сервера (быстрый старт)

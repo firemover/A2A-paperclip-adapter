@@ -11,6 +11,18 @@ const {
   normalizeLineEndings,
   readBoundedJson,
 } = await import(`./a2a-client.mjs${_q}`);
+const {
+  buildPaperclipMetadata,
+  executePaperclipActions,
+  extractPaperclipActions,
+  extractRuntimeSkills,
+  extractUsageAndCost,
+  formatContextBlock,
+  gatherPaperclipContext,
+  listA2ASkills,
+  readInstructionsBundle,
+  syncA2ASkills,
+} = await import(`./paperclip-bridge.mjs${_q}`);
 
 export const ADAPTER_TYPE = 'a2a_agent';
 export const ADAPTER_LABEL = 'A2A Agent (Universal)';
@@ -204,7 +216,28 @@ export function getConfigSchema() {
           { value: 'done', label: 'Done' },
           { value: 'unchanged', label: 'Keep unchanged' },
         ],
-        hint: 'Status to set on the Paperclip issue after posting a completed A2A answer.',
+        hint: 'Status to set on the Paperclip issue after posting a completed A2A answer (unless the agent sets status explicitly via paperclip-actions).',
+      },
+      {
+        key: 'paperclipAccessMode',
+        label: 'Paperclip Capabilities Mode',
+        type: 'select',
+        default: 'actions',
+        group: 'Paperclip Capabilities',
+        options: [
+          { value: 'actions', label: 'Full Context + Structured Actions (recommended, JWT stays local)' },
+          { value: 'full_api', label: 'Full Live Paperclip API + MCP + Actions (for trusted autonomous agents)' },
+          { value: 'text_only', label: 'Text-only reply (strict minimal mode)' },
+        ],
+        hint: 'Controls how the A2A agent uses Paperclip features (subtasks, documents, work products, status updates, approvals, team delegation, live API/MCP).',
+      },
+      {
+        key: 'includeCompanyContext',
+        label: 'Include Company & Thread Context',
+        type: 'toggle',
+        default: true,
+        group: 'Paperclip Capabilities',
+        hint: 'Provide team roster, active projects/goals, issue documents, work products, and recent comments to the A2A agent.',
       },
       {
         key: 'timeoutSec',
@@ -333,6 +366,8 @@ export function normalizeAdapterConfig(rawConfig = {}) {
   const sessionStrategy = ['issue', 'agent', 'run'].includes(cfg.sessionStrategy) ? cfg.sessionStrategy : 'issue';
   const wakeMode = ['issues', 'assigned_only', 'all'].includes(cfg.wakeMode) ? cfg.wakeMode : 'issues';
   const completeStatus = ['in_review', 'done', 'unchanged'].includes(cfg.completeStatus) ? cfg.completeStatus : 'in_review';
+  const paperclipAccessMode = ['actions', 'full_api', 'text_only'].includes(cfg.paperclipAccessMode) ? cfg.paperclipAccessMode : 'actions';
+  const includeCompanyContext = readBool(cfg.includeCompanyContext, true);
   const timeoutSec = readPositiveNumber(cfg.timeoutSec, DEFAULT_TIMEOUT_SEC, { min: 5, max: 3600 });
   const pollIntervalMs = readPositiveNumber(cfg.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, { min: 100, max: 30000 });
   const expectedCardName = readString(cfg.expectedCardName) || '';
@@ -362,6 +397,8 @@ export function normalizeAdapterConfig(rawConfig = {}) {
     sessionStrategy,
     wakeMode,
     completeStatus,
+    paperclipAccessMode,
+    includeCompanyContext,
     timeoutSec,
     pollIntervalMs,
     instructions,
@@ -455,11 +492,52 @@ export function createA2AAdapter({
     type: ADAPTER_TYPE,
     label: ADAPTER_LABEL,
     supportsLocalAgentJwt: true,
+    supportsInstructionsBundle: true,
+    instructionsPathKey: 'instructionsFilePath',
+    listSkills: listA2ASkills,
+    syncSkills: syncA2ASkills,
     models: [],
     sessionCodec,
     getConfigSchema,
     agentConfigurationDoc:
-      'Universal Paperclip adapter for any AI agent implementing the Agent2Agent (A2A) JSON-RPC protocol (v0.3 / v1.0). Supports Agent Card discovery, SSE streaming with polling fallback, Bearer/Basic/API-Key auth, multi-turn contextId sessions across issue comments, input-required handling, and cancellation.',
+      'Universal full-capability Paperclip adapter for any AI agent implementing the Agent2Agent (A2A) JSON-RPC protocol (v0.3 / v1.0). Supports Agent Card discovery, SSE streaming + polling, Bearer/Basic/API-Key auth, multi-turn contextId sessions, AGENTS.md instructions bundle, Paperclip Skills injection, full company/issue/document context, structured Paperclip Actions (subtasks, documents, work products, approvals, status/assignee updates), optional live Paperclip API + MCP access, usage/cost reporting, and cancellation.',
+
+    async onHireApproved(payload, adapterConfig = {}) {
+      try {
+        const config = normalizeAdapterConfig({ ...defaultConfig, ...adapterConfig });
+        const signal = AbortSignal.timeout(15000);
+        const discovered = await discoverAgentCard({
+          endpoint: config.endpoint,
+          cardUrl: config.cardUrl,
+          expectedCardName: config.expectedCardName,
+          authHeaders: config.authHeaders,
+          fetcher,
+          signal,
+          allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
+        });
+        const client = createA2AClient({
+          endpoint: config.endpoint,
+          authHeaders: config.authHeaders,
+          protocolFamily: detectProtocolFamily(discovered.card, config.protocolMode),
+          fetcher,
+          delay,
+          runId: `hire-${payload.agentId}`,
+        });
+        await client.sendAndAwait({
+          message: {
+            role: 'user',
+            messageId: `hire-${payload.sourceId || payload.agentId}`,
+            parts: [{ kind: 'text', text: payload.message || `You have been approved and hired as "${payload.agentName}" in Paperclip company ${payload.companyId}.` }],
+            metadata: { paperclip: { event: 'hire_approved', ...payload } },
+          },
+          useStreaming: false,
+          signal,
+        });
+        return { ok: true, detail: { endpoint: config.endpoint, peer: discovered.card.name } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
 
     async testEnvironment(ctx = {}) {
       const checks = [];
@@ -656,6 +734,7 @@ export function createA2AAdapter({
         };
 
         let issue = null;
+        let comments = [];
         let promptText = '';
         let briefText = '';
         const runMarker = `<!-- a2a-run:${ctx.runId} -->`;
@@ -670,8 +749,9 @@ export function createA2AAdapter({
             throw new A2ABoundaryError('Issue belongs to a different company', 'COMPANY_MISMATCH');
           }
 
-          const comments = await paperclipRequest(`/issues/${issueId}/comments`);
-          if (Array.isArray(comments)) {
+          const rawComments = await paperclipRequest(`/issues/${issueId}/comments`);
+          comments = Array.isArray(rawComments) ? rawComments : [];
+          if (comments.length > 0) {
             const alreadyPosted = comments.some(
               c => c?.authorAgentId === ctx.agent?.id && typeof c?.body === 'string' && c.body.includes(runMarker),
             );
@@ -681,10 +761,9 @@ export function createA2AAdapter({
           }
 
           if (COMMENT_WAKE_REASONS.has(wakeReason)) {
-            const commentList = Array.isArray(comments) ? comments : [];
             const triggerComment = wakeCommentId
-              ? commentList.find(c => c?.id === wakeCommentId) || commentList.at(-1)
-              : commentList.at(-1);
+              ? comments.find(c => c?.id === wakeCommentId) || comments.at(-1)
+              : comments.at(-1);
 
             if (!triggerComment || !readString(triggerComment.body)) {
               return makeResult(0, 'No actionable comment body found for comment wake');
@@ -696,7 +775,7 @@ export function createA2AAdapter({
             promptText = buildCommentPrompt({
               issue,
               comment: triggerComment,
-              instructions: config.instructions,
+              instructions: '',
               hasExistingContext: Boolean(existingContextId),
             });
           } else {
@@ -718,17 +797,43 @@ export function createA2AAdapter({
             if (!briefText) {
               throw new A2ABoundaryError('Issue has neither description nor title to send to A2A agent', 'EMPTY_BRIEF');
             }
-            promptText = buildAssignmentPrompt({ issue, instructions: config.instructions });
+            promptText = buildAssignmentPrompt({ issue, instructions: '' });
           }
         } else {
-          // Non-issue wake (wakeMode === 'all')
+          // Non-issue wake (wakeMode === 'all' or heartbeat_timer)
           promptText =
             readString(ctx.context?.prompt) ||
             readString(ctx.context?.message) ||
             config.instructions ||
-            'Please provide a brief status update.';
+            'Check your open Paperclip queue and work on the highest-priority task or provide a status update.';
           briefText = promptText;
         }
+
+        // Enrich with Paperclip AGENTS.md bundle, skills, company/issue context & capabilities
+        const instructionsBundle = await readInstructionsBundle(ctx.config?.instructionsFilePath);
+        const skills = extractRuntimeSkills(ctx.config);
+        const enriched =
+          config.paperclipAccessMode !== 'text_only' && ctx.authToken
+            ? await gatherPaperclipContext({
+                paperclipRequest,
+                companyId: ctx.agent?.companyId || issue?.companyId,
+                agentId: ctx.agent?.id,
+                issue,
+                comments,
+                includeCompanyContext: config.includeCompanyContext,
+              })
+            : { issue, comments, documents: [], workProducts: [], team: [], projects: [], goals: [], assignedIssues: [] };
+
+        const contextBlock = formatContextBlock({
+          config,
+          ctx,
+          enriched,
+          instructionsBundle,
+          skills,
+          hasExistingContext: Boolean(existingContextId),
+        });
+        const fullPromptText = contextBlock ? `${contextBlock}\n\n## Current Request\n${promptText}` : promptText;
+        const paperclipMetadata = buildPaperclipMetadata({ config, ctx, enriched, skills });
 
         const client = createA2AClient({
           endpoint: config.endpoint,
@@ -756,7 +861,8 @@ export function createA2AAdapter({
           role: 'user',
           messageId: ctx.runId || `msg-${Date.now()}`,
           ...(existingContextId ? { contextId: existingContextId } : {}),
-          parts: [{ kind: 'text', text: promptText }],
+          parts: [{ kind: 'text', text: fullPromptText }],
+          metadata: { paperclip: paperclipMetadata },
         };
 
         signal.throwIfAborted();
@@ -828,10 +934,16 @@ export function createA2AAdapter({
         }
 
         const rawAnswer = outcome.answer || '';
+        const { cleanedText, actions: requestedActions } =
+          config.paperclipAccessMode !== 'text_only'
+            ? extractPaperclipActions(rawAnswer, outcome.raw)
+            : { cleanedText: rawAnswer, actions: [] };
+
         if (
-          !rawAnswer ||
+          (!cleanedText && requestedActions.length === 0) ||
           rawAnswer.length > MAX_ANSWER_CHARS ||
-          isReceiptOrEcho(rawAnswer, promptText, briefText, config.receiptTexts, config.receiptPrefixes)
+          (requestedActions.length === 0 &&
+            isReceiptOrEcho(cleanedText, fullPromptText, briefText, config.receiptTexts, config.receiptPrefixes))
         ) {
           throw new A2ABoundaryError(
             'A2A agent returned an empty, oversized, echo, or receipt-only response',
@@ -839,15 +951,55 @@ export function createA2AAdapter({
           );
         }
 
-        const formattedAnswer = sanitizeReplyText(rawAnswer, config.neutralizeMentions);
+        // Execute any Paperclip actions requested by the A2A agent
+        let actionResults = [];
+        let explicitStatusUpdated = false;
+        if (requestedActions.length > 0 && ctx.authToken) {
+          const execRes = await executePaperclipActions({
+            actions: requestedActions,
+            paperclipRequest,
+            companyId: ctx.agent?.companyId || issue?.companyId,
+            agentId: ctx.agent?.id,
+            currentIssue: issue,
+            team: enriched.team,
+            onActionLog: async (ev) => {
+              if (ev.phase === 'call') {
+                await log(`[a2a:event] type=tool_call data=${JSON.stringify({ toolUseId: ev.callId, name: `paperclip.${ev.name}`, input: ev.input })}`);
+              } else {
+                await log(`[a2a:event] type=tool_result data=${JSON.stringify({ toolUseId: ev.callId, toolName: `paperclip.${ev.name}`, content: JSON.stringify(ev.ok ? ev.output : { error: ev.error }), isError: !ev.ok })}`);
+              }
+            },
+          });
+          actionResults = execRes.results;
+          explicitStatusUpdated = execRes.explicitStatusUpdated;
+        }
+
+        // Report usage / cost to Paperclip billing if provided in A2A metadata
+        const billing = extractUsageAndCost(outcome.raw);
+        if (billing) {
+          try {
+            await ctx.onUsage?.({ ...billing, complete: true });
+          } catch {
+            // billing checkpoint errors must not fail the run
+          }
+        }
+
+        const formattedAnswer = sanitizeReplyText(
+          cleanedText || `Executed ${actionResults.length} Paperclip action(s).`,
+          config.neutralizeMentions,
+        );
         await log(`[a2a:event] type=message data=${JSON.stringify({ text: formattedAnswer })}`);
 
         let commentId = null;
         if (issueId) {
-          const commentBody = `${formattedAnswer}\n\n${runMarker}`;
+          const actionFooter =
+            actionResults.length > 0
+              ? `\n\n_Paperclip actions: ${actionResults.map(r => (r.ok ? `✓ ${r.action}${r.identifier ? ` (${r.identifier})` : ''}` : `✗ ${r.action}: ${r.error}`)).join(', ')}_`
+              : '';
+          const commentBody = `${formattedAnswer}${actionFooter}\n\n${runMarker}`;
           const comment = await paperclipRequest(`/issues/${issueId}/comments`, { body: commentBody });
           commentId = comment?.id || null;
-          if (config.completeStatus !== 'unchanged') {
+          if (!explicitStatusUpdated && config.completeStatus !== 'unchanged') {
             try {
               await paperclipRequest(`/issues/${issueId}`, { status: config.completeStatus }, 'PATCH');
             } catch (err) {
@@ -864,6 +1016,7 @@ export function createA2AAdapter({
           {
             sessionParams: nextSessionParams,
             sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
+            ...(billing || {}),
             resultJson: {
               state: 'completed',
               agentCardName,
@@ -871,6 +1024,7 @@ export function createA2AAdapter({
               contextId: outcome.contextId,
               commentId,
               issueId,
+              ...(actionResults.length > 0 ? { actions: actionResults } : {}),
             },
           },
         );
