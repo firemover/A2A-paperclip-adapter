@@ -1,0 +1,908 @@
+import { setTimeout as wait } from 'node:timers/promises';
+const _q = new URL(import.meta.url).search;
+const {
+  A2ABoundaryError,
+  buildAuthHeaders,
+  canonicalCompareUrl,
+  createA2AClient,
+  detectProtocolFamily,
+  discoverAgentCard,
+  normalizeEndpointUrl,
+  normalizeLineEndings,
+  readBoundedJson,
+} = await import(`./a2a-client.mjs${_q}`);
+
+export const ADAPTER_TYPE = 'a2a_agent';
+export const ADAPTER_LABEL = 'A2A Agent (Universal)';
+const DEFAULT_PAPERCLIP_API = 'http://127.0.0.1:3100/api';
+const DEFAULT_TIMEOUT_SEC = 300;
+const DEFAULT_POLL_INTERVAL_MS = 1200;
+const MAX_ANSWER_CHARS = 48000;
+
+const ISSUE_WAKE_REASONS = new Set([
+  'issue_assigned',
+  'issue_commented',
+  'issue_mentioned',
+  'issue_reopened_via_comment',
+]);
+
+const COMMENT_WAKE_REASONS = new Set([
+  'issue_commented',
+  'issue_mentioned',
+  'issue_reopened_via_comment',
+]);
+
+function readString(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function readBool(value, fallback) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes') return true;
+    if (s === 'false' || s === '0' || s === 'no') return false;
+  }
+  return fallback;
+}
+
+function readPositiveNumber(value, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(n) || n < min) return fallback;
+  return Math.min(n, max);
+}
+
+function parseListField(value) {
+  if (Array.isArray(value)) {
+    return value.map(x => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseExtraHeaders(value) {
+  if (!value) return {};
+  if (typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new A2ABoundaryError('extraHeaders must be a JSON object', 'INVALID_CONFIG');
+      }
+      return parsed;
+    } catch (err) {
+      if (err instanceof A2ABoundaryError) throw err;
+      throw new A2ABoundaryError('extraHeaders must be valid JSON', 'INVALID_CONFIG');
+    }
+  }
+  return {};
+}
+
+export function getConfigSchema() {
+  return {
+    fields: [
+      {
+        key: 'endpoint',
+        label: 'A2A Endpoint URL',
+        type: 'text',
+        required: true,
+        group: 'Connection',
+        hint: 'Base URL of the A2A agent (e.g. http://127.0.0.1:18800/ or https://agent.example.com/a2a/). Remote endpoints require HTTPS unless dev override is enabled.',
+      },
+      {
+        key: 'cardUrl',
+        label: 'Agent Card URL (optional)',
+        type: 'text',
+        group: 'Connection',
+        hint: 'Override /.well-known/agent-card.json if the Agent Card is served at a custom path or proxy URL.',
+      },
+      {
+        key: 'expectedCardName',
+        label: 'Expected Agent Card Name (optional)',
+        type: 'text',
+        group: 'Connection',
+        hint: 'Pin the expected Agent Card name. When set, dispatch fails closed if the card name does not match.',
+      },
+      {
+        key: 'authType',
+        label: 'Authentication',
+        type: 'select',
+        default: 'none',
+        group: 'Authentication',
+        options: [
+          { value: 'none', label: 'None' },
+          { value: 'bearer', label: 'Bearer Token' },
+          { value: 'basic', label: 'HTTP Basic' },
+          { value: 'api_key', label: 'API Key Header' },
+        ],
+        hint: 'Credentials sent to the A2A agent. Paperclip JWT is never forwarded to external A2A agents.',
+      },
+      {
+        key: 'authToken',
+        label: 'Auth Token / Password / API Key',
+        type: 'text',
+        group: 'Authentication',
+        meta: { secret: true },
+        hint: 'Secret credential for Bearer, Basic password, or API Key auth.',
+      },
+      {
+        key: 'authUsername',
+        label: 'Basic Auth Username (optional)',
+        type: 'text',
+        group: 'Authentication',
+        hint: 'Used only when Authentication is HTTP Basic. Defaults to "paperclip".',
+      },
+      {
+        key: 'authHeaderName',
+        label: 'API Key Header Name',
+        type: 'text',
+        default: 'X-API-Key',
+        group: 'Authentication',
+        hint: 'Header name used when Authentication is API Key Header.',
+      },
+      {
+        key: 'protocolMode',
+        label: 'A2A Protocol Version',
+        type: 'select',
+        default: 'auto',
+        group: 'Protocol & Execution',
+        options: [
+          { value: 'auto', label: 'Auto-detect from Agent Card' },
+          { value: 'a2a-0.3', label: 'A2A v0.3 JSON-RPC' },
+          { value: 'a2a-1.0', label: 'A2A v1.0 JSON-RPC' },
+        ],
+      },
+      {
+        key: 'transportMode',
+        label: 'Transport Mode',
+        type: 'select',
+        default: 'auto',
+        group: 'Protocol & Execution',
+        options: [
+          { value: 'auto', label: 'Auto (SSE streaming if supported, else polling)' },
+          { value: 'streaming', label: 'Prefer SSE Streaming (message/stream)' },
+          { value: 'polling', label: 'Polling only (message/send + tasks/get)' },
+        ],
+      },
+      {
+        key: 'sessionStrategy',
+        label: 'Session Continuity',
+        type: 'select',
+        default: 'issue',
+        group: 'Protocol & Execution',
+        options: [
+          { value: 'issue', label: 'Per Issue (reuse A2A contextId across comments)' },
+          { value: 'agent', label: 'Per Agent (shared A2A contextId)' },
+          { value: 'run', label: 'Per Run (fresh A2A context every run)' },
+        ],
+      },
+      {
+        key: 'wakeMode',
+        label: 'Wake Triggers',
+        type: 'select',
+        default: 'issues',
+        group: 'Protocol & Execution',
+        options: [
+          { value: 'issues', label: 'Issue assignments & comments' },
+          { value: 'assigned_only', label: 'Issue assignments only' },
+          { value: 'all', label: 'All wakes (including manual & scheduled)' },
+        ],
+      },
+      {
+        key: 'completeStatus',
+        label: 'Issue Status on Reply',
+        type: 'select',
+        default: 'in_review',
+        group: 'Protocol & Execution',
+        options: [
+          { value: 'in_review', label: 'In Review (recommended for human review)' },
+          { value: 'done', label: 'Done' },
+          { value: 'unchanged', label: 'Keep unchanged' },
+        ],
+        hint: 'Status to set on the Paperclip issue after posting a completed A2A answer.',
+      },
+      {
+        key: 'timeoutSec',
+        label: 'Timeout (seconds)',
+        type: 'number',
+        default: DEFAULT_TIMEOUT_SEC,
+        group: 'Protocol & Execution',
+      },
+      {
+        key: 'pollIntervalMs',
+        label: 'Poll Interval (ms)',
+        type: 'number',
+        default: DEFAULT_POLL_INTERVAL_MS,
+        group: 'Protocol & Execution',
+      },
+      {
+        key: 'instructions',
+        label: 'System Instructions (optional)',
+        type: 'textarea',
+        group: 'Prompt & Safety',
+        hint: 'Stable role or safety instructions prepended to briefs sent to this A2A agent.',
+      },
+      {
+        key: 'neutralizeMentions',
+        label: 'Neutralize @mentions in replies',
+        type: 'toggle',
+        default: true,
+        group: 'Prompt & Safety',
+        hint: 'Replaces @ with ＠ in posted issue comments to prevent unintended agent mention loops.',
+      },
+      {
+        key: 'allowInsecureRemoteHttp',
+        label: 'Allow remote HTTP (dev only)',
+        type: 'toggle',
+        default: false,
+        group: 'Advanced',
+        hint: 'Unsafe dev-only override allowing plain HTTP for non-loopback A2A or Paperclip URLs.',
+      },
+      {
+        key: 'paperclipApiUrl',
+        label: 'Paperclip API URL (optional)',
+        type: 'text',
+        group: 'Advanced',
+        hint: 'Override local Paperclip API base URL (defaults to http://127.0.0.1:3100/api).',
+      },
+      {
+        key: 'extraHeaders',
+        label: 'Extra Headers (JSON)',
+        type: 'textarea',
+        group: 'Advanced',
+        hint: 'Optional JSON object of additional non-secret HTTP headers sent to the A2A agent.',
+      },
+      {
+        key: 'receiptTexts',
+        label: 'Ignored Receipt Texts (one per line)',
+        type: 'textarea',
+        group: 'Advanced',
+        hint: 'Exact transport acknowledgement strings rejected as non-answers.',
+      },
+      {
+        key: 'receiptPrefixes',
+        label: 'Ignored Receipt Prefixes (one per line)',
+        type: 'textarea',
+        group: 'Advanced',
+        hint: 'Response prefixes rejected as non-answers.',
+      },
+    ],
+  };
+}
+
+export const sessionCodec = {
+  deserialize(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const contextId = readString(raw.contextId);
+    const taskId = readString(raw.taskId);
+    const issueId = readString(raw.issueId);
+    const endpoint = readString(raw.endpoint);
+    const strategy = readString(raw.strategy);
+    const agentCardName = readString(raw.agentCardName);
+    if (!contextId && !taskId) return null;
+    return {
+      ...(contextId ? { contextId } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(issueId ? { issueId } : {}),
+      ...(endpoint ? { endpoint } : {}),
+      ...(strategy ? { strategy } : {}),
+      ...(agentCardName ? { agentCardName } : {}),
+    };
+  },
+  serialize(params) {
+    return this.deserialize(params);
+  },
+  getDisplayId(params) {
+    if (!params) return null;
+    return readString(params.contextId) ?? readString(params.taskId);
+  },
+};
+
+export function normalizeAdapterConfig(rawConfig = {}) {
+  const cfg = rawConfig && typeof rawConfig === 'object' && !Array.isArray(rawConfig) ? rawConfig : {};
+  const allowInsecureRemoteHttp = readBool(cfg.allowInsecureRemoteHttp, false);
+  const endpoint = normalizeEndpointUrl(cfg.endpoint, {
+    label: 'A2A endpoint',
+    allowInsecureRemoteHttp,
+    appendTrailingSlash: true,
+  });
+  const cardUrl = readString(cfg.cardUrl)
+    ? normalizeEndpointUrl(cfg.cardUrl, {
+        label: 'Agent Card URL',
+        allowInsecureRemoteHttp,
+        appendTrailingSlash: false,
+      })
+    : '';
+  const authType = ['none', 'bearer', 'basic', 'api_key'].includes(cfg.authType) ? cfg.authType : 'none';
+  const extraHeaders = parseExtraHeaders(cfg.extraHeaders);
+  const authHeaders = buildAuthHeaders({
+    authType,
+    authToken: cfg.authToken,
+    authUsername: cfg.authUsername,
+    authHeaderName: cfg.authHeaderName,
+    extraHeaders,
+  });
+
+  const protocolMode = ['auto', 'a2a-0.3', 'a2a-1.0'].includes(cfg.protocolMode) ? cfg.protocolMode : 'auto';
+  const transportMode = ['auto', 'streaming', 'polling'].includes(cfg.transportMode) ? cfg.transportMode : 'auto';
+  const sessionStrategy = ['issue', 'agent', 'run'].includes(cfg.sessionStrategy) ? cfg.sessionStrategy : 'issue';
+  const wakeMode = ['issues', 'assigned_only', 'all'].includes(cfg.wakeMode) ? cfg.wakeMode : 'issues';
+  const completeStatus = ['in_review', 'done', 'unchanged'].includes(cfg.completeStatus) ? cfg.completeStatus : 'in_review';
+  const timeoutSec = readPositiveNumber(cfg.timeoutSec, DEFAULT_TIMEOUT_SEC, { min: 5, max: 3600 });
+  const pollIntervalMs = readPositiveNumber(cfg.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, { min: 100, max: 30000 });
+  const expectedCardName = readString(cfg.expectedCardName) || '';
+  const instructions = typeof cfg.instructions === 'string' ? cfg.instructions.trim() : '';
+  const neutralizeMentions = readBool(cfg.neutralizeMentions, true);
+  const paperclipApiRaw = readString(cfg.paperclipApiUrl) ||
+    readString(process.env.PAPERCLIP_API_URL) ||
+    readString(process.env.CONTINUUM_PAPERCLIP_API_URL) ||
+    DEFAULT_PAPERCLIP_API;
+  let paperclipApiUrl = normalizeEndpointUrl(paperclipApiRaw, {
+    label: 'Paperclip API URL',
+    allowInsecureRemoteHttp,
+    appendTrailingSlash: false,
+  }).replace(/\/$/, '');
+  if (!paperclipApiUrl.endsWith('/api')) {
+    paperclipApiUrl += '/api';
+  }
+
+  return {
+    endpoint,
+    cardUrl,
+    expectedCardName,
+    authType,
+    authHeaders,
+    protocolMode,
+    transportMode,
+    sessionStrategy,
+    wakeMode,
+    completeStatus,
+    timeoutSec,
+    pollIntervalMs,
+    instructions,
+    neutralizeMentions,
+    allowInsecureRemoteHttp,
+    paperclipApiUrl,
+    receiptTexts: parseListField(cfg.receiptTexts),
+    receiptPrefixes: parseListField(cfg.receiptPrefixes),
+  };
+}
+
+function makeResult(exitCode, summary, extra = {}) {
+  return {
+    exitCode,
+    signal: null,
+    timedOut: false,
+    summary,
+    errorMessage: null,
+    ...extra,
+  };
+}
+
+function sanitizeReplyText(text, neutralizeMentions) {
+  let cleaned = normalizeLineEndings(text).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ').trim();
+  if (neutralizeMentions) {
+    cleaned = cleaned.replace(/@/g, '＠');
+  }
+  return cleaned;
+}
+
+function isReceiptOrEcho(answer, sentText, briefText, receiptTexts, receiptPrefixes) {
+  const normAnswer = normalizeLineEndings(answer).trim();
+  if (!normAnswer) return true;
+  if (/^pong[.!]?$/i.test(normAnswer)) return true;
+  if (sentText && normAnswer === normalizeLineEndings(sentText).trim()) return true;
+  if (briefText && normAnswer === normalizeLineEndings(briefText).trim()) return true;
+  if (receiptTexts.some(r => normAnswer === normalizeLineEndings(r).trim())) return true;
+  if (receiptPrefixes.some(p => normAnswer.startsWith(normalizeLineEndings(p).trim()))) return true;
+  return false;
+}
+
+function resolveSessionContextId(runtime, config, issueId) {
+  if (config.sessionStrategy === 'run') return null;
+  const params = sessionCodec.deserialize(runtime?.sessionParams);
+  if (!params?.contextId) return null;
+  if (params.endpoint && canonicalCompareUrl(params.endpoint) !== canonicalCompareUrl(config.endpoint)) {
+    return null;
+  }
+  if (config.sessionStrategy === 'issue') {
+    if (!issueId || params.issueId !== issueId) return null;
+  }
+  return params.contextId;
+}
+
+function buildAssignmentPrompt({ issue, instructions }) {
+  const parts = [];
+  if (instructions) parts.push(instructions);
+  const header = [
+    issue.identifier ? `Issue: ${issue.identifier}` : null,
+    issue.title ? `Title: ${issue.title}` : null,
+  ].filter(Boolean).join('\n');
+  if (header) parts.push(header);
+  const desc = typeof issue.description === 'string' ? issue.description.trim() : '';
+  if (desc) parts.push(desc);
+  return parts.join('\n\n').trim();
+}
+
+function buildCommentPrompt({ issue, comment, instructions, hasExistingContext }) {
+  const parts = [];
+  if (!hasExistingContext && instructions) parts.push(instructions);
+  if (!hasExistingContext) {
+    const header = [
+      issue.identifier ? `Issue: ${issue.identifier}` : null,
+      issue.title ? `Title: ${issue.title}` : null,
+    ].filter(Boolean).join('\n');
+    if (header) parts.push(header);
+    const desc = typeof issue.description === 'string' ? issue.description.trim() : '';
+    if (desc) parts.push(`Original issue description:\n${desc}`);
+  }
+  const commentBody = typeof comment?.body === 'string' ? comment.body.trim() : '';
+  parts.push(`New comment:\n${commentBody}`);
+  return parts.join('\n\n').trim();
+}
+
+export function createA2AAdapter({
+  fetcher = globalThis.fetch,
+  delay = wait,
+  defaultConfig = {},
+} = {}) {
+  return {
+    type: ADAPTER_TYPE,
+    label: ADAPTER_LABEL,
+    supportsLocalAgentJwt: true,
+    models: [],
+    sessionCodec,
+    getConfigSchema,
+    agentConfigurationDoc:
+      'Universal Paperclip adapter for any AI agent implementing the Agent2Agent (A2A) JSON-RPC protocol (v0.3 / v1.0). Supports Agent Card discovery, SSE streaming with polling fallback, Bearer/Basic/API-Key auth, multi-turn contextId sessions across issue comments, input-required handling, and cancellation.',
+
+    async testEnvironment(ctx = {}) {
+      const checks = [];
+      const merged = { ...defaultConfig, ...(ctx.config || {}) };
+      let config;
+      try {
+        config = normalizeAdapterConfig(merged);
+        checks.push({
+          code: 'a2a-config',
+          level: 'info',
+          message: `Configured A2A endpoint ${config.endpoint} (auth: ${config.authType}, transport: ${config.transportMode}, protocol: ${config.protocolMode}).`,
+        });
+      } catch (err) {
+        checks.push({
+          code: 'a2a-config',
+          level: 'error',
+          message: err instanceof Error ? err.message : 'Invalid A2A adapter configuration',
+          hint: 'Set a valid A2A endpoint URL and auth configuration in the agent settings.',
+        });
+        return {
+          adapterType: ADAPTER_TYPE,
+          status: 'fail',
+          checks,
+          testedAt: new Date().toISOString(),
+        };
+      }
+
+      try {
+        const signal = AbortSignal.timeout(8000);
+        const discovered = await discoverAgentCard({
+          endpoint: config.endpoint,
+          cardUrl: config.cardUrl,
+          expectedCardName: config.expectedCardName,
+          authHeaders: config.authHeaders,
+          fetcher,
+          signal,
+          allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
+        });
+        const { card, capabilities, skills, securitySchemes } = discovered;
+        const family = detectProtocolFamily(card, config.protocolMode);
+        checks.push({
+          code: 'a2a-agent-card',
+          level: 'info',
+          message: `Connected to A2A agent "${card.name || 'Unnamed'}" (v${card.version || '?'}, protocol ${card.protocolVersion || family}, streaming: ${capabilities.streaming ? 'yes' : 'no'}, skills: ${skills.length}).`,
+        });
+
+        if (card.url) {
+          try {
+            if (canonicalCompareUrl(card.url) !== canonicalCompareUrl(config.endpoint)) {
+              checks.push({
+                code: 'a2a-card-url-diff',
+                level: 'info',
+                message: `Agent Card advertises URL ${card.url}, while adapter is configured for ${config.endpoint}.`,
+                hint: 'This is normal behind a tunnel/proxy; requests will still go to your configured endpoint.',
+              });
+            }
+          } catch {
+            checks.push({
+              code: 'a2a-card-url-invalid',
+              level: 'warn',
+              message: `Agent Card url "${card.url}" is not a valid absolute URL.`,
+            });
+          }
+        }
+
+        const schemeKeys = Object.keys(securitySchemes);
+        if (schemeKeys.length > 0 && config.authType === 'none') {
+          checks.push({
+            code: 'a2a-auth-hint',
+            level: 'info',
+            message: `Agent Card declares securitySchemes (${schemeKeys.join(', ')}), while adapter auth is set to "none".`,
+            hint: 'If the agent rejects unauthenticated requests, configure Authentication in agent settings.',
+          });
+        }
+      } catch (err) {
+        checks.push({
+          code: 'a2a-agent-card',
+          level: 'error',
+          message: err instanceof Error ? err.message : 'Failed to fetch A2A Agent Card',
+          hint: 'Verify the A2A agent is running and serves /.well-known/agent-card.json or /.well-known/agent.json.',
+        });
+      }
+
+      const status = checks.some(c => c.level === 'error')
+        ? 'fail'
+        : checks.some(c => c.level === 'warn')
+          ? 'warn'
+          : 'pass';
+
+      return {
+        adapterType: ADAPTER_TYPE,
+        status,
+        checks,
+        testedAt: new Date().toISOString(),
+      };
+    },
+
+    async execute(ctx) {
+      const log = async (line, stream = 'stdout') => {
+        try {
+          await ctx.onLog?.(stream, line.endsWith('\n') ? line : line + '\n');
+        } catch {
+          // logging must not crash execution
+        }
+      };
+
+      const wakeReason = readString(ctx.context?.wakeReason) || 'manual';
+      const issueId = readString(ctx.context?.issueId) || readString(ctx.context?.taskId);
+      const wakeCommentId = readString(ctx.context?.commentId) || readString(ctx.context?.wakeCommentId);
+
+      let config;
+      try {
+        config = normalizeAdapterConfig({ ...defaultConfig, ...(ctx.config || {}) });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Invalid A2A configuration';
+        await log(`[a2a:event] type=error data=${JSON.stringify({ message: msg })}`);
+        return makeResult(1, 'A2A adapter configuration is invalid', {
+          errorMessage: msg,
+          errorFamily: 'configuration',
+        });
+      }
+
+      // Check wake trigger policy — ignore internal watchdog wakes (e.g. issue_disposition_repair)
+      if (config.wakeMode === 'assigned_only' && wakeReason !== 'issue_assigned') {
+        return makeResult(0, `No external work: wakeReason "${wakeReason}" ignored in assigned_only mode`);
+      }
+      if (config.wakeMode === 'issues' && !ISSUE_WAKE_REASONS.has(wakeReason) && !(wakeReason === 'manual' && issueId)) {
+        return makeResult(0, `No external work: wakeReason "${wakeReason}" ignored in issues mode`);
+      }
+
+      let activeTaskId = null;
+      let dispatched = false;
+      let cancelListener = null;
+
+      try {
+        if (typeof ctx.onCancellationReady === 'function') {
+          await ctx.onCancellationReady();
+        }
+        ctx.signal?.throwIfAborted();
+
+        const timeoutSignal = AbortSignal.timeout(config.timeoutSec * 1000);
+        const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeoutSignal]) : timeoutSignal;
+
+        await log(`[a2a] Discovering Agent Card at ${config.cardUrl || config.endpoint}`);
+        const discovered = await discoverAgentCard({
+          endpoint: config.endpoint,
+          cardUrl: config.cardUrl,
+          expectedCardName: config.expectedCardName,
+          authHeaders: config.authHeaders,
+          fetcher,
+          signal,
+          allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
+        });
+
+        const agentCardName = discovered.card.name || 'A2A Agent';
+        const protocolFamily = detectProtocolFamily(discovered.card, config.protocolMode);
+        const useStreaming =
+          config.transportMode === 'streaming' ||
+          (config.transportMode === 'auto' && discovered.capabilities.streaming);
+
+        await log(`[a2a] Peer "${agentCardName}" ready (protocol v${protocolFamily}, streaming=${useStreaming})`);
+
+        await ctx.onMeta?.({
+          adapterType: ADAPTER_TYPE,
+          command: 'a2a-jsonrpc',
+          commandNotes: [
+            `endpoint=${config.endpoint}`,
+            `peer=${agentCardName}`,
+            `protocol=${protocolFamily}`,
+            `transport=${useStreaming ? 'stream' : 'poll'}`,
+          ],
+          context: { wakeReason, issueId: issueId || undefined },
+        });
+
+        // Paperclip API helper (authToken NEVER leaves Paperclip API requests)
+        const paperclipRequest = async (path, body, methodOverride = null) => {
+          if (!ctx.authToken) {
+            throw new A2ABoundaryError('Paperclip did not issue scoped run authToken', 'MISSING_PAPERCLIP_AUTH');
+          }
+          const headers = {
+            Authorization: `Bearer ${ctx.authToken}`,
+            'X-Paperclip-Run-Id': ctx.runId || '',
+            'Content-Type': 'application/json',
+          };
+          const method = methodOverride || (body !== undefined ? 'POST' : 'GET');
+          const response = await fetcher(`${config.paperclipApiUrl}${path}`, {
+            method,
+            headers,
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+            redirect: 'error',
+            signal,
+          });
+          return readBoundedJson(response, `Paperclip ${path}`, signal);
+        };
+
+        let issue = null;
+        let promptText = '';
+        let briefText = '';
+        const runMarker = `<!-- a2a-run:${ctx.runId} -->`;
+        const existingContextId = resolveSessionContextId(ctx.runtime, config, issueId);
+
+        if (issueId) {
+          issue = await paperclipRequest(`/issues/${issueId}`);
+          if (!issue || issue.id !== issueId) {
+            throw new A2ABoundaryError('Paperclip issue readback mismatch', 'ISSUE_MISMATCH');
+          }
+          if (ctx.agent?.companyId && issue.companyId && issue.companyId !== ctx.agent.companyId) {
+            throw new A2ABoundaryError('Issue belongs to a different company', 'COMPANY_MISMATCH');
+          }
+
+          const comments = await paperclipRequest(`/issues/${issueId}/comments`);
+          if (Array.isArray(comments)) {
+            const alreadyPosted = comments.some(
+              c => c?.authorAgentId === ctx.agent?.id && typeof c?.body === 'string' && c.body.includes(runMarker),
+            );
+            if (alreadyPosted) {
+              return makeResult(0, 'This run already posted its result');
+            }
+          }
+
+          if (COMMENT_WAKE_REASONS.has(wakeReason)) {
+            const commentList = Array.isArray(comments) ? comments : [];
+            const triggerComment = wakeCommentId
+              ? commentList.find(c => c?.id === wakeCommentId) || commentList.at(-1)
+              : commentList.at(-1);
+
+            if (!triggerComment || !readString(triggerComment.body)) {
+              return makeResult(0, 'No actionable comment body found for comment wake');
+            }
+            if (ctx.agent?.id && triggerComment.authorAgentId === ctx.agent.id) {
+              return makeResult(0, 'Skipped self-authored comment to prevent reply loop');
+            }
+            briefText = triggerComment.body.trim();
+            promptText = buildCommentPrompt({
+              issue,
+              comment: triggerComment,
+              instructions: config.instructions,
+              hasExistingContext: Boolean(existingContextId),
+            });
+          } else {
+            // Assignment or manual issue wake
+            if (['done', 'cancelled'].includes(issue.status)) {
+              return makeResult(0, `Issue is already in terminal status "${issue.status}"`);
+            }
+            if (issue.assigneeAgentId === ctx.agent?.id && ['todo', 'in_progress'].includes(issue.status)) {
+              try {
+                await paperclipRequest(`/issues/${issueId}/checkout`, {
+                  agentId: ctx.agent.id,
+                  expectedStatuses: ['todo', 'in_progress'],
+                });
+              } catch (err) {
+                await log(`[a2a] Checkout notice: ${err instanceof Error ? err.message : String(err)}`);
+              }
+            }
+            briefText = (typeof issue.description === 'string' ? issue.description.trim() : '') || (issue.title || '').trim();
+            if (!briefText) {
+              throw new A2ABoundaryError('Issue has neither description nor title to send to A2A agent', 'EMPTY_BRIEF');
+            }
+            promptText = buildAssignmentPrompt({ issue, instructions: config.instructions });
+          }
+        } else {
+          // Non-issue wake (wakeMode === 'all')
+          promptText =
+            readString(ctx.context?.prompt) ||
+            readString(ctx.context?.message) ||
+            config.instructions ||
+            'Please provide a brief status update.';
+          briefText = promptText;
+        }
+
+        const client = createA2AClient({
+          endpoint: config.endpoint,
+          authHeaders: config.authHeaders,
+          protocolFamily,
+          fetcher,
+          delay,
+          runId: ctx.runId || 'run',
+          pollIntervalMs: config.pollIntervalMs,
+          onEvent: async (ev) => {
+            await log(`[a2a:event] type=${ev.type} data=${JSON.stringify(ev)}`);
+          },
+        });
+
+        if (ctx.signal) {
+          cancelListener = () => {
+            if (activeTaskId) {
+              void client.cancelTask(activeTaskId);
+            }
+          };
+          ctx.signal.addEventListener('abort', cancelListener, { once: true });
+        }
+
+        const requestMessage = {
+          role: 'user',
+          messageId: ctx.runId || `msg-${Date.now()}`,
+          ...(existingContextId ? { contextId: existingContextId } : {}),
+          parts: [{ kind: 'text', text: promptText }],
+        };
+
+        signal.throwIfAborted();
+        ctx.onDispatch?.();
+        dispatched = true;
+        await log(`[a2a] Dispatching to "${agentCardName}"${existingContextId ? ` (contextId=${existingContextId})` : ''}`);
+
+        const outcome = await client.sendAndAwait({
+          message: requestMessage,
+          useStreaming,
+          signal,
+          onTaskCreated: async (taskId, contextId) => {
+            activeTaskId = taskId;
+            await log(`[a2a] Task created: ${taskId}${contextId ? ` (contextId=${contextId})` : ''}`);
+          },
+        });
+
+        activeTaskId = null;
+
+        const nextSessionParams = outcome.contextId || outcome.taskId
+          ? sessionCodec.serialize({
+              contextId: outcome.contextId || existingContextId || undefined,
+              taskId: outcome.taskId || undefined,
+              issueId: issueId || undefined,
+              endpoint: config.endpoint,
+              strategy: config.sessionStrategy,
+              agentCardName,
+            })
+          : null;
+
+        if (outcome.state === 'input-required') {
+          const questionText = sanitizeReplyText(
+            outcome.answer || `${agentCardName} requested additional input to continue.`,
+            config.neutralizeMentions,
+          );
+          let commentId = null;
+          if (issueId) {
+            const body = `**${agentCardName}** needs input to continue:\n\n${questionText}\n\n${runMarker}`;
+            const comment = await paperclipRequest(`/issues/${issueId}/comments`, { body });
+            commentId = comment?.id || null;
+            if (config.completeStatus !== 'unchanged') {
+              try {
+                await paperclipRequest(`/issues/${issueId}`, { status: 'blocked' }, 'PATCH');
+              } catch (err) {
+                await log(`[a2a] Status update to blocked skipped: ${err instanceof Error ? err.message : String(err)}`);
+              }
+            }
+          }
+          await log(`[a2a:event] type=message data=${JSON.stringify({ text: questionText })}`);
+          return makeResult(0, `${agentCardName} requested input; posted on issue`, {
+            sessionParams: nextSessionParams,
+            sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
+            resultJson: {
+              state: 'input-required',
+              agentCardName,
+              taskId: outcome.taskId,
+              contextId: outcome.contextId,
+              commentId,
+              issueId,
+            },
+          });
+        }
+
+        if (outcome.state !== 'completed') {
+          throw new A2ABoundaryError(
+            `A2A task ended with state "${outcome.state}"${outcome.answer ? `: ${outcome.answer.slice(0, 200)}` : ''}`,
+            `A2A_${outcome.state.toUpperCase()}`,
+          );
+        }
+
+        const rawAnswer = outcome.answer || '';
+        if (
+          !rawAnswer ||
+          rawAnswer.length > MAX_ANSWER_CHARS ||
+          isReceiptOrEcho(rawAnswer, promptText, briefText, config.receiptTexts, config.receiptPrefixes)
+        ) {
+          throw new A2ABoundaryError(
+            'A2A agent returned an empty, oversized, echo, or receipt-only response',
+            'INVALID_ANSWER',
+          );
+        }
+
+        const formattedAnswer = sanitizeReplyText(rawAnswer, config.neutralizeMentions);
+        await log(`[a2a:event] type=message data=${JSON.stringify({ text: formattedAnswer })}`);
+
+        let commentId = null;
+        if (issueId) {
+          const commentBody = `${formattedAnswer}\n\n${runMarker}`;
+          const comment = await paperclipRequest(`/issues/${issueId}/comments`, { body: commentBody });
+          commentId = comment?.id || null;
+          if (config.completeStatus !== 'unchanged') {
+            try {
+              await paperclipRequest(`/issues/${issueId}`, { status: config.completeStatus }, 'PATCH');
+            } catch (err) {
+              await log(`[a2a] Status update to ${config.completeStatus} skipped: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+
+        return makeResult(
+          0,
+          issueId
+            ? `Completed A2A response from ${agentCardName} posted to issue`
+            : `Completed A2A response from ${agentCardName}`,
+          {
+            sessionParams: nextSessionParams,
+            sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
+            resultJson: {
+              state: 'completed',
+              agentCardName,
+              taskId: outcome.taskId,
+              contextId: outcome.contextId,
+              commentId,
+              issueId,
+            },
+          },
+        );
+      } catch (err) {
+        if (ctx.signal?.aborted && activeTaskId) {
+          // Best-effort cancellation already triggered by abort listener
+        }
+        const timedOut = err?.name === 'TimeoutError';
+        const cancelled = Boolean(ctx.signal?.aborted);
+        const reason =
+          err instanceof A2ABoundaryError
+            ? err.message
+            : cancelled
+              ? 'Paperclip cancelled the run'
+              : timedOut
+                ? `A2A deadline exceeded (${config.timeoutSec}s)`
+                : err instanceof Error
+                  ? err.message
+                  : 'Transport or execution error';
+
+        await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason })}`, 'stderr');
+        return makeResult(1, 'A2A execution failed', {
+          timedOut,
+          errorMessage: `${reason}${dispatched ? ' (request was dispatched to A2A peer)' : ''}`,
+          errorCode: err instanceof A2ABoundaryError ? err.code : undefined,
+          ...(!dispatched ? { executionRecovery: { kind: 'bootstrap', providerWorkStarted: false } } : {}),
+        });
+      } finally {
+        if (ctx.signal && cancelListener) {
+          ctx.signal.removeEventListener('abort', cancelListener);
+        }
+      }
+    },
+  };
+}

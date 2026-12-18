@@ -1,40 +1,65 @@
-# Continuum A2A adapter for Paperclip
+# Paperclip Universal A2A Adapter
 
-Configurable Paperclip adapter package for one operator-selected A2A peer. It is intentionally limited to the tested `a2a-0.3-jsonrpc-message-send-tasks-get` profile described in [CONTRACT.md](CONTRACT.md); it does not claim compatibility with every A2A agent.
+Universal [Paperclip](https://github.com/paperclipai/paperclip) external adapter for **any AI agent implementing the Agent2Agent (A2A) protocol**, built on top of the Continuum Paperclip adapter foundation.
 
-## Files
+Install this package once in Paperclip (**Settings → Adapters → Install from local directory** or npm), then connect any number of A2A agents directly from Paperclip's UI without editing code or duplicating adapter packages.
 
-- `bridge.mjs` — shared adapter factory, profile validation and dispatch flow
-- `dispatch-state.mjs` — durable single-dispatch reservation and recipient fingerprint
-- `peer-template/` — generic Paperclip external-adapter entrypoint and credential-free profile example
-- `binding.json.example` — placeholder format for local Paperclip company/agent UUID bindings
-- `bridge.test.mjs` — mock-based security and behavior tests
+## Features (`a2a_agent`)
 
-## Configure a peer
+- **Zero-code per-agent configuration**: Declarative `getConfigSchema()` renders connection, authentication, protocol, transport, session, and safety fields directly in the Paperclip UI.
+- **Broad A2A compatibility**:
+  - Automatic Agent Card discovery (`/.well-known/agent-card.json` with fallback to `/.well-known/agent.json`, or explicit `cardUrl`).
+  - **A2A v0.3 JSON-RPC** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) and **A2A v1.0 JSON-RPC** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) with automatic detection and fallback.
+  - **SSE streaming** (`message/stream`) when advertised by the Agent Card, with automatic fallback to `message/send` + bounded `tasks/get` polling.
+  - Handles both `Task` responses (artifacts, `status.message`, `history`) and direct synchronous `Message` replies.
+- **Full Paperclip issue lifecycle**:
+  - `issue_assigned` — checks out the issue, dispatches the brief, posts the agent's reply.
+  - `issue_commented` / `issue_mentioned` / `issue_reopened_via_comment` — continues the conversation using persisted A2A `contextId` (`sessionCodec`) and automatically skips self-authored comments to prevent reply loops.
+  - `input-required` — posts the agent's clarifying question on the issue and preserves `contextId` / `taskId` so the next human comment resumes the task.
+  - Cancellation — sends best-effort `tasks/cancel` when Paperclip aborts a run.
+  - Live transcript UI — ships `./ui-parser` (`ui-parser.cjs`, `paperclip.adapterUiParser: "1"`) for structured status and streaming assistant output in Paperclip's run log.
+- **Security & safety**:
+  - Paperclip's `authToken` (JWT) is used **only** for local Paperclip API calls and is **never** forwarded to external A2A agents.
+  - Supports `none`, `bearer`, `basic`, and `api_key` authentication to the A2A agent.
+  - Remote A2A and Paperclip URLs require HTTPS by default (loopback HTTP allowed; dev override `allowInsecureRemoteHttp` is opt-in).
+  - Neutralizes `@mentions` (`@` → `＠`) in posted replies by default to prevent accidental mention loops.
+  - Filters empty replies, `pong`, echoes, and configurable `receiptTexts` / `receiptPrefixes`.
+  - Run-scoped comment idempotency (`<!-- a2a-run:<runId> -->`) prevents duplicate comments on retry.
 
-1. Copy `peer-template/` to a sibling directory such as `peer-example/`; the template imports `../bridge.mjs`, so it must remain beside the shared module.
-2. Copy `peer.json.example` to `peer.json` in that directory. Set a unique `name`, `adapterType`, `endpoint`, `cardEndpoint` (only when the peer advertises an internal URL through a trusted transport proxy; otherwise omit it), `expectedCardName`, `bindingKey`, and `protocolProfile`. The only supported profile is `a2a-0.3-jsonrpc-message-send-tasks-get`. Optional `receiptTexts` lists exact full responses from this peer that are known transport acknowledgements; matching is exact, never prefix-based, and these values are part of the approval fingerprint.
-3. Create `binding.local.json` from `binding.json.example`, add the trusted Paperclip `companyId` and UUID under the chosen `bindingKey`, and restrict the file to the service user (`chmod 600`). This file is local operator configuration and is ignored by Git. Never commit real company or agent identifiers.
-4. Optionally set `CONTINUUM_PAPERCLIP_API_URL` for the Paperclip API base (default `http://127.0.0.1:3100/api`). Remote Paperclip API URLs must use HTTPS. Credentials, query strings, and fragments are rejected; plain HTTP is allowed only for loopback.
-5. Install the peer directory in Paperclip using **Settings → Adapters → Install from local directory**. The resulting adapter can only run on a local Paperclip execution target.
-6. Create an operator approval for the exact issue brief and the normalized profile fingerprint. The approval is invalidated when the recipient profile changes. A prior or uncertain dispatch must be reconciled, never blindly resent.
+## Quick Start in Paperclip
 
-The configured A2A endpoint is static. Discovery reads the Agent Card and requires its declared name, URL, preferred JSON-RPC transport and protocol version to match that static profile; it cannot change the approved endpoint or establish cryptographic identity. The A2A request carries no Paperclip JWT or other authorization header. Do not put secrets in issue text.
+1. Clone or copy this repository onto your Paperclip host:
+   ```bash
+   git clone https://github.com/firemover/continuum-paperclip-adapter.git
+   ```
+2. In Paperclip, open **Settings → Adapters → Install from local directory** and point it to the repository directory (or install via API `POST /api/adapters/install` with `{"packageName": "/path/to/continuum-paperclip-adapter", "isLocalPath": true}`).
+3. Create a new Agent in Paperclip and choose adapter type **A2A Agent (Universal)** (`a2a_agent`).
+4. Configure the agent's **A2A Endpoint URL** (for example `http://127.0.0.1:18800/` for a local Ouroboros peer, or `https://your-agent.example.com/a2a/`), optional authentication, and session/transport preferences.
+5. Click **Test Environment** to verify Agent Card discovery, protocol version, capabilities, and skills.
+6. Assign an issue to the agent — it will execute via A2A and post its response as a comment; reply in comments to continue the same A2A session (`contextId`).
 
-## Supported protocol subset
+## Architecture & Files
 
-The adapter implements A2A v0.3.0 JSON-RPC 2.0 (`protocolVersion: 0.3`, `preferredTransport: JSONRPC`): `message/send` with `configuration.blocking: false`, then `tasks/get` polling. It accepts `submitted`/`working`, reads the returned task once with `tasks/get` even when `message/send` reports immediate `completed`, and requires the task ID to stay stable; polling is at most 250 reads and within the configured deadline. It publishes only `completed` with bounded nonempty text whose artifacts contain text parts only, whose `Task.history` echoes the dispatched user message's `messageId` and exact text, and whose artifact text matches the text parts of the last `agent` history message after line-ending normalization (CRLF, CR, NEL, and Unicode line/paragraph separators to LF). Missing or inconsistent history is rejected, while spaces and Unicode normalization remain significant. This is an adapter-specific consistency rule, not a guarantee of A2A v0.3.0 or cryptographic proof: a configured but untrusted peer can fabricate both history and artifact. The integration therefore trusts the operator-selected peer and presents its output for human review; the check catches inconsistent Task representations, not a dishonest peer. Peers that omit these fields are rejected. The answer must also not be an echo, `pong`, an exact configured receipt (`receiptTexts`), or text beginning with a configured receipt marker (`receiptPrefixes`). Configure only stable receipt-specific prefixes: matching any prefix rejects the whole answer, so broad prefixes can reject legitimate replies. Filtering known receipts cannot prove arbitrary output is genuine; unrecognized dynamic stubs remain a limitation. Before dispatch it checks the Agent Card name, endpoint URL and declared transport/version against the static profile. Other transports, streaming, auth schemes, task shapes, result types, and protocol negotiation are unsupported and must fail closed.
+### Universal A2A Adapter (root package)
+- `package.json` — Paperclip external adapter package manifest (`exports["."]`, `exports["./ui-parser"]`, `paperclip.adapterUiParser: "1"`).
+- `index.mjs` — Paperclip external-adapter entrypoint exporting `type`, `label`, `createServerAdapter`, `getConfigSchema`, `sessionCodec`, plus Continuum exports.
+- `a2a-adapter.mjs` — Universal `a2a_agent` Paperclip `ServerAdapterModule` implementation.
+- `a2a-client.mjs` — Reusable A2A JSON-RPC + SSE client, Agent Card discovery, and result extraction.
+- `ui-parser.cjs` — Paperclip UI transcript parser for `[a2a]` and `[a2a:event]` log lines.
+- `a2a-adapter.test.mjs` — Unit & integration tests for the universal A2A adapter.
 
-## Current Paperclip feature boundary
+### Continuum Static-Profile Adapter (preserved for backward compatibility)
+- `bridge.mjs` — Strict single-dispatch static-profile adapter (`createPeerAdapter`) with `Task.history` consistency binding and operator approval gate (see [CONTRACT.md](CONTRACT.md)).
+- `dispatch-state.mjs` — Durable filesystem approval and once-only dispatch reservation (`operator-state/`).
+- `peer-template/` and `peer-ark/` — Static-profile per-peer entrypoints.
+- `binding.json.example` — Placeholder format for local Paperclip company/agent UUID bindings.
+- `bridge.test.mjs` — 68 security and regression tests for the strict Continuum profile.
 
-Supported path: local Paperclip `issue_assigned` run → one statically configured A2A v0.3 peer → bounded text answer as a single issue comment. The adapter verifies local company/agent binding, exact operator-approved brief and recipient profile, checks out and re-reads the issue before dispatch, reserves each issue against blind replay, polls with cancellation/deadline limits, then re-checks approval and unchanged issue content before publishing. Non-assignment wakeups are no-ops; the adapter does not take arbitrary Paperclip actions.
-
-Important gaps (not implied by the generic peer template): attachments; transferring title, labels, priority or other issue fields; writing issue fields or changing status/assignee; an A2A `input-required` human-in-the-loop exchange; remote Paperclip execution targets; inbound webhooks/push, streaming, A2A v1.0, or authenticated A2A. These need separate contract, consent, and live compatibility work. Mock tests do not establish that a real peer supports the history consistency convention, nor do they test live Paperclip plugin installation/execution.
-
-## Tests
+## Running Tests
 
 ```bash
+npm test
+# or individually:
+node --test a2a-adapter.test.mjs
 node --test bridge.test.mjs
 ```
-
-Tests use mocked Paperclip and A2A responses; they do not prove compatibility with a live peer or prove the external adapter host's runtime behavior.
