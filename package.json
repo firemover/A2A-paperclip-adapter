@@ -4,6 +4,9 @@
   "description": "Universal Paperclip external adapter for any AI agent supporting the Agent2Agent (A2A) protocol, built on the Continuum adapter foundation",
   "type": "module",
   "license": "MIT",
+  "bin": {
+    "paperclip-a2a": "./bin/install.mjs"
+  },
   "exports": {
     ".": "./index.mjs",
     "./ui-parser": "./ui-parser.cjs",
@@ -18,7 +21,12 @@
   "scripts": {
     "test": "node --test bridge.test.mjs a2a-adapter.test.mjs",
     "test:a2a": "node --test a2a-adapter.test.mjs",
-    "test:continuum": "node --test bridge.test.mjs"
+    "test:continuum": "node --test bridge.test.mjs",
+    "install:paperclip": "node bin/install.mjs install",
+    "connect": "node bin/install.mjs connect",
+    "probe": "node bin/install.mjs probe",
+    "doctor": "node bin/install.mjs doctor",
+    "example:agent": "node examples/minimal-a2a-agent.mjs"
   },
   "engines": {
     "node": ">=20.0.0"
