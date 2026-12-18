@@ -429,13 +429,26 @@ test('rejects pong and configured receipt texts/prefixes', async () => {
   }
 });
 
-test('ignores internal watchdog wakeReason like issue_disposition_repair without calling A2A', async () => {
+test('ignores internal watchdog wakeReason like issue_disposition_repair without calling A2A or publishing a comment', async () => {
   const f = makeFixture({
     context: { wakeReason: 'issue_disposition_repair', issueId: ISSUE_ID },
   });
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 0);
-  assert.match(r.summary, /issue_disposition_repair/);
+  // Empty summary: Paperclip posts any non-empty summary as an issue comment.
+  assert.equal(r.summary.trim(), '');
+  assert.equal(f.calls.length, 0);
+  assert.match(f.logs.map(l => l.chunk).join(''), /issue_disposition_repair/);
+});
+
+test('assigned_only mode ignores a comment wake without a publishable summary', async () => {
+  const f = makeFixture({
+    config: { wakeMode: 'assigned_only' },
+    context: { wakeReason: 'issue_commented', issueId: ISSUE_ID },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.summary.trim(), '');
   assert.equal(f.calls.length, 0);
 });
 
