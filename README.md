@@ -1,65 +1,111 @@
-# Paperclip Universal A2A Adapter
+# Paperclip Universal A2A Adapter (`a2a_agent`)
 
 Universal [Paperclip](https://github.com/paperclipai/paperclip) external adapter for **any AI agent implementing the Agent2Agent (A2A) protocol**, built on top of the Continuum Paperclip adapter foundation.
 
-Install this package once in Paperclip (**Settings → Adapters → Install from local directory** or npm), then connect any number of A2A agents directly from Paperclip's UI without editing code or duplicating adapter packages.
+Install this package **once** in Paperclip, then connect any number of A2A agents via CLI or Paperclip's UI — zero code changes, zero external runtime dependencies.
 
-## Features (`a2a_agent`)
+> **Подключаете ИИ-агента?** Просто передайте ему файл **[`AGENT_SETUP.md`](AGENT_SETUP.md)** — там готовый промпт, контракт A2A, эталонный сервер [`examples/minimal-a2a-agent.mjs`](examples/minimal-a2a-agent.mjs) и машиночитаемый CLI (`--json`) для самостоятельного разворачивания и подключения.
 
-- **Zero-code per-agent configuration**: Declarative `getConfigSchema()` renders connection, authentication, protocol, transport, session, and safety fields directly in the Paperclip UI.
-- **Broad A2A compatibility**:
-  - Automatic Agent Card discovery (`/.well-known/agent-card.json` with fallback to `/.well-known/agent.json`, or explicit `cardUrl`).
-  - **A2A v0.3 JSON-RPC** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) and **A2A v1.0 JSON-RPC** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) with automatic detection and fallback.
-  - **SSE streaming** (`message/stream`) when advertised by the Agent Card, with automatic fallback to `message/send` + bounded `tasks/get` polling.
-  - Handles both `Task` responses (artifacts, `status.message`, `history`) and direct synchronous `Message` replies.
-- **Full Paperclip issue lifecycle**:
-  - `issue_assigned` — checks out the issue, dispatches the brief, posts the agent's reply.
-  - `issue_commented` / `issue_mentioned` / `issue_reopened_via_comment` — continues the conversation using persisted A2A `contextId` (`sessionCodec`) and automatically skips self-authored comments to prevent reply loops.
-  - `input-required` — posts the agent's clarifying question on the issue and preserves `contextId` / `taskId` so the next human comment resumes the task.
-  - Cancellation — sends best-effort `tasks/cancel` when Paperclip aborts a run.
-  - Live transcript UI — ships `./ui-parser` (`ui-parser.cjs`, `paperclip.adapterUiParser: "1"`) for structured status and streaming assistant output in Paperclip's run log.
-- **Security & safety**:
-  - Paperclip's `authToken` (JWT) is used **only** for local Paperclip API calls and is **never** forwarded to external A2A agents.
-  - Supports `none`, `bearer`, `basic`, and `api_key` authentication to the A2A agent.
-  - Remote A2A and Paperclip URLs require HTTPS by default (loopback HTTP allowed; dev override `allowInsecureRemoteHttp` is opt-in).
-  - Neutralizes `@mentions` (`@` → `＠`) in posted replies by default to prevent accidental mention loops.
-  - Filters empty replies, `pong`, echoes, and configurable `receiptTexts` / `receiptPrefixes`.
-  - Run-scoped comment idempotency (`<!-- a2a-run:<runId> -->`) prevents duplicate comments on retry.
+---
 
-## Quick Start in Paperclip
+## Быстрая установка (1 команда)
 
-1. Clone or copy this repository onto your Paperclip host:
-   ```bash
-   git clone https://github.com/firemover/continuum-paperclip-adapter.git
-   ```
-2. In Paperclip, open **Settings → Adapters → Install from local directory** and point it to the repository directory (or install via API `POST /api/adapters/install` with `{"packageName": "/path/to/continuum-paperclip-adapter", "isLocalPath": true}`).
-3. Create a new Agent in Paperclip and choose adapter type **A2A Agent (Universal)** (`a2a_agent`).
-4. Configure the agent's **A2A Endpoint URL** (for example `http://127.0.0.1:18800/` for a local Ouroboros peer, or `https://your-agent.example.com/a2a/`), optional authentication, and session/transport preferences.
-5. Click **Test Environment** to verify Agent Card discovery, protocol version, capabilities, and skills.
-6. Assign an issue to the agent — it will execute via A2A and post its response as a comment; reply in comments to continue the same A2A session (`contextId`).
+### Вариант A: One-liner скрипт (Linux / macOS)
 
-## Architecture & Files
+Установка адаптера в локальный Paperclip (`http://127.0.0.1:3100`):
+```bash
+curl -fsSL https://raw.githubusercontent.com/firemover/continuum-paperclip-adapter/main/install.sh | bash
+```
 
-### Universal A2A Adapter (root package)
-- `package.json` — Paperclip external adapter package manifest (`exports["."]`, `exports["./ui-parser"]`, `paperclip.adapterUiParser: "1"`).
-- `index.mjs` — Paperclip external-adapter entrypoint exporting `type`, `label`, `createServerAdapter`, `getConfigSchema`, `sessionCodec`, plus Continuum exports.
-- `a2a-adapter.mjs` — Universal `a2a_agent` Paperclip `ServerAdapterModule` implementation.
-- `a2a-client.mjs` — Reusable A2A JSON-RPC + SSE client, Agent Card discovery, and result extraction.
-- `ui-parser.cjs` — Paperclip UI transcript parser for `[a2a]` and `[a2a:event]` log lines.
-- `a2a-adapter.test.mjs` — Unit & integration tests for the universal A2A adapter.
+Установка + автоматическое подключение вашего A2A-агента к компании Paperclip (например, `CON`):
+```bash
+PAPERCLIP_URL="http://127.0.0.1:3100" \
+PAPERCLIP_EMAIL="you@example.com" \
+PAPERCLIP_PASSWORD="your-password" \
+PAPERCLIP_COMPANY="CON" \
+A2A_ENDPOINT="http://127.0.0.1:18800/" \
+A2A_AGENT_NAME="My A2A Agent" \
+  bash install.sh
+```
 
-### Continuum Static-Profile Adapter (preserved for backward compatibility)
-- `bridge.mjs` — Strict single-dispatch static-profile adapter (`createPeerAdapter`) with `Task.history` consistency binding and operator approval gate (see [CONTRACT.md](CONTRACT.md)).
-- `dispatch-state.mjs` — Durable filesystem approval and once-only dispatch reservation (`operator-state/`).
-- `peer-template/` and `peer-ark/` — Static-profile per-peer entrypoints.
-- `binding.json.example` — Placeholder format for local Paperclip company/agent UUID bindings.
-- `bridge.test.mjs` — 68 security and regression tests for the strict Continuum profile.
+### Вариант B: Из клонированного репозитория (CLI)
 
-## Running Tests
+```bash
+git clone https://github.com/firemover/continuum-paperclip-adapter.git
+cd continuum-paperclip-adapter
+
+# 1. Установить (или hot-reload) адаптер a2a_agent в Paperclip
+node bin/install.mjs install --paperclip http://127.0.0.1:3100
+
+# 2. Проверить любой A2A endpoint (Agent Card, протокол, streaming, auth)
+node bin/install.mjs probe http://127.0.0.1:18800/
+
+# 3. Подключить A2A-агента к компании Paperclip
+node bin/install.mjs connect \
+  --paperclip http://127.0.0.1:3100 \
+  --company CON \
+  --endpoint http://127.0.0.1:18800/ \
+  --name "My A2A Agent"
+
+# 4. Диагностика установки
+node bin/install.mjs doctor --paperclip http://127.0.0.1:3100
+```
+*(Для Paperclip в режиме `authenticated` передайте `--email` / `--password` или переменные окружения `PAPERCLIP_EMAIL` / `PAPERCLIP_PASSWORD`. Все команды поддерживают `--json`.)*
+
+### Вариант C: Через UI Paperclip
+
+1. Откройте **Settings → Adapters → Install from local directory** и укажите путь к папке репозитория.
+2. Перейдите в **Agents → New Agent** и выберите **A2A Agent (Universal)** (`a2a_agent`).
+3. Укажите **A2A Endpoint URL** (и при необходимости аутентификацию) → нажмите **Test Environment** → сохраните.
+
+---
+
+## Возможности (`a2a_agent`)
+
+- **Настройка в UI без кода**: `getConfigSchema()` рендерит 20 полей конфигурации (подключение, auth, протокол, транспорт, сессии, безопасность) прямо в интерфейсе Paperclip.
+- **Широкая совместимость с A2A**:
+  - автообнаружение Agent Card (`/.well-known/agent-card.json` + fallback `/.well-known/agent.json`, либо явный `cardUrl`);
+  - **A2A v0.3 JSON-RPC** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) и **A2A v1.0 JSON-RPC** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) с автоопределением и fallback;
+  - **SSE-стриминг** (`message/stream`), если поддерживается пиром, с автоматическим откатом на `message/send` + `tasks/get` polling;
+  - поддержка как `Task` (`artifacts`, `status.message`, `history`), так и прямых синхронных `Message`.
+- **Полный жизненный цикл Paperclip**:
+  - `issue_assigned` — checkout задачи, отправка задания, публикация ответа, перевод статуса в `in_review` (настраивается);
+  - `issue_commented` / `issue_mentioned` / `issue_reopened_via_comment` — продолжение диалога по сохранённому `contextId` (`sessionCodec`) с защитой от зацикливания на собственные комментарии;
+  - `input-required` — публикация уточняющего вопроса в задаче с сохранением сессии;
+  - отмена (`tasks/cancel`) при остановке запуска в Paperclip;
+  - live-транскрипт в UI Paperclip через `./ui-parser` (`ui-parser.cjs`).
+- **Безопасность**:
+  - JWT Paperclip (`ctx.authToken`) никогда не отправляется внешнему A2A-агенту;
+  - поддержка `none`, `bearer`, `basic`, `api_key`;
+  - удалённые URL требуют HTTPS (loopback HTTP разрешён; `allowInsecureRemoteHttp` только как явный dev-флаг);
+  - нейтрализация `@mentions` (`@` → `＠`) по умолчанию, фильтрация `pong`/эхо/квитанций и идемпотентность комментариев по `runId`.
+
+---
+
+## Структура репозитория
+
+### Универсальный A2A-адаптер и установщик
+- `package.json` — манифест внешнего адаптера Paperclip и CLI (`paperclip-a2a`).
+- `install.sh` — one-liner установщик для Linux/macOS.
+- `bin/install.mjs` — CLI-установщик (`install`, `connect`, `probe`, `doctor`, `--json`).
+- `AGENT_SETUP.md` — подробная инструкция и промпт для ИИ-агента по разворачиванию и подключению.
+- `examples/minimal-a2a-agent.mjs` — минимальный эталонный A2A v0.3 JSON-RPC + SSE сервер без зависимостей.
+- `index.mjs` — точка входа внешнего адаптера Paperclip.
+- `a2a-adapter.mjs` — реализация `ServerAdapterModule` (`a2a_agent`).
+- `a2a-client.mjs` — универсальный A2A JSON-RPC + SSE клиент.
+- `ui-parser.cjs` — парсер логов транскрипта для UI Paperclip.
+- `a2a-adapter.test.mjs` — автотесты универсального адаптера и CLI.
+
+### Статический профиль Continuum (сохранён для обратной совместимости)
+- `bridge.mjs`, `dispatch-state.mjs`, `peer-template/`, `peer-ark/`, `binding.json.example`, `CONTRACT.md`, `bridge.test.mjs` (68 тестов).
+
+---
+
+## Тесты
 
 ```bash
 npm test
-# or individually:
+# или по отдельности:
 node --test a2a-adapter.test.mjs
 node --test bridge.test.mjs
 ```

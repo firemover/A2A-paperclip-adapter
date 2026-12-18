@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { createA2AAdapter, getConfigSchema, normalizeAdapterConfig, sessionCodec } from './a2a-adapter.mjs';
 import { createServerAdapter, type as exportedType } from './index.mjs';
+import { createMinimalA2AServer } from './examples/minimal-a2a-agent.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const require = createRequire(import.meta.url);
 const { parseStdoutLine } = require('./ui-parser.cjs');
@@ -422,4 +427,55 @@ test('ui-parser parses [a2a] and [a2a:event] lines into Paperclip transcript ent
     { kind: 'stderr', ts, text: 'A2A task failed: boom' },
   ]);
   assert.deepEqual(sessionCodec.deserialize({ contextId: 'c1', taskId: 't1' }), { contextId: 'c1', taskId: 't1' });
+});
+
+test('minimal A2A reference server works end-to-end with CLI probe and SSE streaming', async (t) => {
+  const server = createMinimalA2AServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const { port } = server.address();
+  const endpoint = `http://127.0.0.1:${port}/`;
+
+  // 1. CLI probe --json
+  const { stdout } = await execFileAsync(process.execPath, ['bin/install.mjs', 'probe', endpoint, '--json'], {
+    cwd: process.cwd(),
+  });
+  const probed = JSON.parse(stdout);
+  assert.equal(probed.ok, true);
+  assert.equal(probed.name, 'MinimalA2AAgent');
+  assert.equal(probed.capabilities.streaming, true);
+
+  // 2. Live HTTP + SSE call via adapter (mocking only Paperclip API)
+  const comments = [];
+  const adapter = createA2AAdapter({
+    fetcher: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.startsWith('http://127.0.0.1:3100/api/')) {
+        if (u.endsWith('/comments') && opts.method === 'POST') {
+          const body = JSON.parse(opts.body).body;
+          comments.push({ id: `c-${comments.length + 1}`, authorAgentId: AGENT_ID, body });
+          return Response.json(comments.at(-1));
+        }
+        if (u.endsWith('/comments')) return Response.json(comments);
+        if (u.endsWith('/checkout')) return Response.json({ id: ISSUE_ID, companyId: COMPANY_ID, status: 'in_progress', assigneeAgentId: AGENT_ID });
+        return Response.json({ id: ISSUE_ID, companyId: COMPANY_ID, title: 'Demo', description: 'Hello minimal server', status: 'todo', assigneeAgentId: AGENT_ID });
+      }
+      return globalThis.fetch(url, opts);
+    },
+  });
+
+  const r1 = await adapter.execute({
+    runId: RUN_ID,
+    agent: { id: AGENT_ID, companyId: COMPANY_ID, name: 'Demo' },
+    config: { endpoint, transportMode: 'streaming' },
+    context: { wakeReason: 'issue_assigned', issueId: ISSUE_ID },
+    runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+    authToken: PAPERCLIP_JWT,
+    async onCancellationReady() {},
+    async onLog() {},
+  });
+  assert.equal(r1.exitCode, 0, r1.errorMessage);
+  assert.ok(r1.sessionParams?.contextId);
+  assert.match(comments[0].body, /turn 1.*Hello minimal server/s);
 });
