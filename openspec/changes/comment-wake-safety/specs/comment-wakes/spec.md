@@ -66,3 +66,29 @@ The adapter SHALL dispatch the verified comment snapshot without re-fetching its
 #### Scenario: Reply posted but status update failed
 - **WHEN** the reply comment was posted but the configured status PATCH failed
 - **THEN** the event is recorded completed (the reply is not sent twice), and the run returns an error naming the failed status update.
+
+### Requirement: Recovery preserves verified work and session continuity
+
+A worker SHALL retry verification of already registered, awaiting-verification comments on a subsequent wake for the same issue. It SHALL snapshot the IDs before the authoritative API read so later arrivals are not judged against an earlier response. A failed API read SHALL leave those IDs awaiting verification. A lock holder SHALL check for and verify newly awaiting IDs before releasing the issue lock so a concurrent wake cannot leave them behind.
+
+A worker releasing its issue lock after a pre-dispatch failure SHALL atomically check for non-excluded pending work. If such work arrived, it SHALL continue draining before release; excluded failures remain pending for a later wake.
+
+When a peer reply was posted but a later operation failed, the event SHALL be completed without replay and its returned session parameters SHALL be used by subsequent events and retained in the final failure result.
+
+Operator reconciliation SHALL NOT promote an awaiting-verification or unverified quarantined comment directly to pending. A quarantined comment may be restored to pending only if it has a valid stored verified snapshot; claimed events require explicit operator disposition after examining the external effects.
+
+#### Scenario: Verification read fails and another wake arrives
+- **WHEN** a comment is registered and its verification read fails, then a later wake arrives for the same issue
+- **THEN** the registered comment is verified again against the authoritative response before dispatch.
+
+#### Scenario: Another comment arrives while a failed worker releases its lock
+- **WHEN** a pre-dispatch failure is excluded from retry and another verified comment becomes pending before lock release
+- **THEN** the lock holder continues draining the new comment before releasing the lock.
+
+#### Scenario: Posted reply followed by a status failure
+- **WHEN** a reply is posted, its status update fails, and another comment is processed in the same drain
+- **THEN** the later dispatch and the final failure result preserve the most recent session parameters.
+
+#### Scenario: Operator attempts to replay an unverified comment
+- **WHEN** an operator requests a pending state for a comment without a valid verified snapshot
+- **THEN** the journal refuses that transition.

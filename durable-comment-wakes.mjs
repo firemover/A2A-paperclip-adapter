@@ -53,24 +53,30 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     return readBoundedJson(response, `Paperclip ${path}`, signal);
   };
   const encoded = encodeURIComponent(issueId);
-  const issue = await get(`/issues/${encoded}`);
-  if (issue?.id !== issueId || issue?.companyId !== ctx.agent.companyId) throw new Error('Issue identity or company mismatch');
-  const comments = await get(`/issues/${encoded}/comments`);
-  if (!Array.isArray(comments)) throw new Error('Invalid comments response');
-  const items = ids.map(id => {
-    const matches = comments.filter(c => c?.id === id);
-    const comment = matches.length === 1 ? matches[0] : null;
-    return {
-      id,
-      verified: !!comment && (comment.issueId == null || comment.issueId === issueId) &&
-        (comment.companyId == null || comment.companyId === ctx.agent.companyId) &&
-        typeof comment.body === 'string' && !!comment.body.trim(),
-      createdAt: typeof comment?.createdAt === 'string' ? comment.createdAt : null,
-      body: typeof comment?.body === 'string' ? comment.body : null,
-      author: typeof comment?.authorAgentId === 'string' ? comment.authorAgentId : null,
-    };
-  });
-  const accepted = await journal({ op: 'accept', ...args, prefix, items });
+  const verifyAwaiting = async verificationIds => {
+    const issue = await get(`/issues/${encoded}`);
+    if (issue?.id !== issueId || issue?.companyId !== ctx.agent.companyId) throw new Error('Issue identity or company mismatch');
+    const comments = await get(`/issues/${encoded}/comments`);
+    if (!Array.isArray(comments)) throw new Error('Invalid comments response');
+    const items = verificationIds.map(id => {
+      const matches = comments.filter(c => c?.id === id);
+      const comment = matches.length === 1 ? matches[0] : null;
+      return {
+        id,
+        verified: !!comment && (comment.issueId == null || comment.issueId === issueId) &&
+          (comment.companyId == null || comment.companyId === ctx.agent.companyId) &&
+          typeof comment.body === 'string' && !!comment.body.trim(),
+        createdAt: typeof comment?.createdAt === 'string' ? comment.createdAt : null,
+        body: typeof comment?.body === 'string' ? comment.body : null,
+        author: typeof comment?.authorAgentId === 'string' ? comment.authorAgentId : null,
+      };
+    });
+    return journal({ op: 'accept', ...args, prefix, items });
+  };
+  // Snapshot registered IDs before fetching comments; later arrivals stay
+  // awaiting verification rather than being judged against an older response.
+  const verificationIds = await journal({ op: 'awaiting_verification', ...args, prefix });
+  const accepted = await verifyAwaiting(verificationIds);
   for (const [id, state, reason] of accepted.quarantined || []) {
     await log(`[a2a] Comment ${id} requires reconciliation: ${state}${reason ? ` (${reason})` : ''}`);
   }
@@ -99,12 +105,26 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   while (true) {
     const next = await journal({ op: 'claim_next', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
     if (!next) {
+      const lateIds = await journal({ op: 'awaiting_verification', ...args, prefix });
+      if (lateIds.length) {
+        try {
+          const late = await verifyAwaiting(lateIds);
+          for (const [id, state, reason] of late.quarantined || []) {
+            await log(`[a2a] Comment ${id} requires reconciliation: ${state}${reason ? ` (${reason})` : ''}`);
+          }
+          continue;
+        } catch (err) {
+          await log(`[a2a] Pending comment verification failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       const ended = await journal({ op: 'end', ...args, prefix, token: lock });
       if (ended.released) break;
       if (failureResult) {
-        // Only items this worker already failed before dispatch remain pending.
-        await journal({ op: 'abandon', ...args, prefix, token: lock });
-        return failureResult;
+        // Atomically release only if all remaining pending work is excluded.
+        const released = await journal({ op: 'abandon', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
+        if (released) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
+        if (ended.claimed > 0) return reconcile('Claimed events remain unresolved; issue lock retained');
+        continue;
       }
       if (ended.pending > 0) continue;
       await log(`[a2a] Issue has ${ended.claimed} claimed event(s) requiring reconciliation`);
@@ -158,6 +178,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token })) throw new Error('Comment claim could not be completed');
       lastResult = res;
       finalResult = res;
+      lastSessionParams = res.sessionParams || lastSessionParams;
       continue;
     }
     if (!dispatched) {
@@ -168,7 +189,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     }
     return reconcile(`${res?.errorMessage || 'Comment execution failed'} (request was dispatched to A2A peer)`);
   }
-  if (failureResult) return failureResult;
-  if (finalResult) return finalResult;
+  if (failureResult) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
+  if (finalResult) return lastSessionParams ? { ...finalResult, sessionParams: lastSessionParams } : finalResult;
   return lastResult || { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
 }

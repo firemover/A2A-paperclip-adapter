@@ -96,6 +96,10 @@ class CommentJournal:
             self.db.execute('ROLLBACK')
             raise
 
+    def awaiting_verification(self, prefix):
+        """Return registered IDs that a later wake must reverify."""
+        return [r[0] for r in self.db.execute("SELECT comment FROM comments WHERE company=? AND agent=? AND issue=? AND state='pending' AND reason='awaiting_verification' ORDER BY comment", _prefix(prefix))]
+
     def request_assignment(self, prefix):
         """Record that an assignment wake asks for work on this issue."""
         prefix = _prefix(prefix)
@@ -232,7 +236,7 @@ class CommentJournal:
             self.db.execute('ROLLBACK')
             raise
 
-    def abandon(self, prefix, token):
+    def abandon(self, prefix, token, exclude_ids=(), exclude_assignment=False):
         """Release the lock after a pre-dispatch failure left nothing claimed."""
         prefix = _prefix(prefix)
         self.db.execute('BEGIN IMMEDIATE')
@@ -240,7 +244,15 @@ class CommentJournal:
             self._require_lock(prefix, token)
             claimed = self.db.execute("SELECT COUNT(*) FROM comments WHERE company=? AND agent=? AND issue=? AND state='claimed'", prefix).fetchone()[0]
             claimed += self.db.execute("SELECT COUNT(*) FROM assignments WHERE company=? AND agent=? AND issue=? AND state='claimed'", prefix).fetchone()[0]
-            if claimed:
+            sql = "SELECT COUNT(*) FROM comments WHERE company=? AND agent=? AND issue=? AND state='pending' AND reason IS NULL"
+            params = list(prefix)
+            if exclude_ids:
+                sql += " AND comment NOT IN (" + ",".join(['?'] * len(exclude_ids)) + ")"
+                params.extend(exclude_ids)
+            pending = self.db.execute(sql, params).fetchone()[0]
+            if not exclude_assignment:
+                pending += self.db.execute("SELECT COUNT(*) FROM assignments WHERE company=? AND agent=? AND issue=? AND state='pending'", prefix).fetchone()[0]
+            if claimed or pending:
                 self.db.execute('COMMIT')
                 return False
             self.db.execute('DELETE FROM issue_locks WHERE company=? AND agent=? AND issue=? AND token=?', (*prefix, token))
@@ -269,7 +281,7 @@ class CommentJournal:
             raise ValueError('unsupported explicit reconciliation')
         if kind == 'comment':
             if new_state == 'pending':
-                cur = self.db.execute("UPDATE comments SET state='pending', token=NULL, reason=NULL WHERE company=? AND agent=? AND issue=? AND comment=? AND state=?", (*prefix, event_id, expected_state))
+                cur = self.db.execute("UPDATE comments SET state='pending', token=NULL WHERE company=? AND agent=? AND issue=? AND comment=? AND state=? AND reason IS NULL AND created_at IS NOT NULL AND body IS NOT NULL AND length(trim(body)) > 0", (*prefix, event_id, expected_state))
             else:
                 cur = self.db.execute("UPDATE comments SET state='completed', token=NULL WHERE company=? AND agent=? AND issue=? AND comment=? AND state=?", (*prefix, event_id, expected_state))
         elif kind == 'assignment' and expected_state == 'claimed':
@@ -308,6 +320,8 @@ def _main():
         elif data['op'] == 'register':
             journal.register(data['prefix'], data['ids'])
             value = True
+        elif data['op'] == 'awaiting_verification':
+            value = journal.awaiting_verification(data['prefix'])
         elif data['op'] == 'request_assignment':
             journal.request_assignment(data['prefix'])
             value = True
@@ -326,7 +340,7 @@ def _main():
         elif data['op'] == 'end':
             value = journal.end(data['prefix'], data['token'])
         elif data['op'] == 'abandon':
-            value = journal.abandon(data['prefix'], data['token'])
+            value = journal.abandon(data['prefix'], data['token'], data.get('exclude') or [], bool(data.get('excludeAssignment')))
         elif data['op'] == 'list_open':
             value = journal.list_open()
         elif data['op'] == 'status':
