@@ -2,13 +2,17 @@
 
 ## ADDED Requirements
 
-### Requirement: Filtered wakes stay off the issue thread
-When `wakeMode` rejects a wake, the adapter SHALL return exit code 0, SHALL make no A2A or Paperclip API call, SHALL return an empty `summary`, and SHALL write the ignored wake reason to the run log through `ctx.onLog`. An empty summary is required because Paperclip publishes a non-empty adapter summary as an issue comment.
+### Requirement: Filtered wakes and no-op guards stay off the issue thread
+When `wakeMode` rejects a wake or an early no-op guard skips dispatch (already-posted run, missing comment body, self-authored comment, or terminal issue status), the adapter SHALL return exit code 0, SHALL make no A2A call, SHALL return an empty `summary`, and SHALL await writing the reason to the run log through `ctx.onLog` before returning.
 
 #### Scenario: Watchdog wake in issues mode
 - **WHEN** Paperclip invokes the adapter with `issue_disposition_repair` while `wakeMode` is `issues`
-- **THEN** the adapter returns exit code 0, makes no network call, returns an empty `summary`, and the run log names `issue_disposition_repair`
+- **THEN** the adapter awaits `ctx.onLog` with `issue_disposition_repair`, returns exit code 0 with an empty `summary`, and makes no network call
 
 #### Scenario: Non-assignment wake in assigned_only mode
 - **WHEN** `wakeMode` is `assigned_only` and the wake reason is not `issue_assigned`
-- **THEN** the adapter returns exit code 0, makes no network call, returns an empty `summary`, and the run log names the ignored wake reason
+- **THEN** the adapter awaits `ctx.onLog` with the ignored wake reason, returns exit code 0 with an empty `summary`, and makes no network call
+
+#### Scenario: Early no-op guard on issue or comment
+- **WHEN** a comment wake is triggered by a self-authored comment, a run already posted its result, or an assigned issue is already `done` or `cancelled`
+- **THEN** the adapter awaits `ctx.onLog` with the reason, returns exit code 0 with an empty `summary`, and makes no A2A call

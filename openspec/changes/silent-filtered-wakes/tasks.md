@@ -1,7 +1,6 @@
 # Tasks
 
-- [x] 1.1 Return an empty summary from both filtered-wake branches in `a2a-adapter.mjs`, logging the reason through `ctx.onLog`.
-- [x] 1.2 Update the watchdog test to require an empty summary, zero network calls, and the reason in the log.
-- [x] 1.3 Add a test that `assigned_only` ignores `issue_commented` the same way.
-- [x] 1.4 `openspec validate silent-filtered-wakes --strict` — valid.
-- [x] 1.5 `node --test a2a-adapter.test.mjs` 20/20 and `node --test bridge.test.mjs` 68/68, Node v22.24.0, working tree only.
+- [x] 1.1 Return an empty summary and await `ctx.onLog` via `silentNoop()` for both filtered-wake branches and all early no-op guards in `a2a-adapter.mjs`.
+- [x] 1.2 Update and expand `a2a-adapter.test.mjs` to verify awaited async `onLog`, empty `summary`, and zero A2A calls across filtered wakes, self-authored comments, duplicate runs, and terminal issue status.
+- [x] 1.3 Validate with `openspec validate silent-filtered-wakes --strict` and run full `npm test`.
+- [x] 1.4 Push updates to `silent-filtered-wakes`, merge PR #1 into `main`, and reload `a2a_agent` on Paperclip.
