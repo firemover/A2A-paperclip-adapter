@@ -360,7 +360,8 @@ test('issue_commented resumes existing contextId and ignores self-authored comme
   });
   const rSelf = await fSelf.adapter.execute(fSelf.ctx);
   assert.equal(rSelf.exitCode, 0);
-  assert.match(rSelf.summary, /self-authored/);
+  assert.equal(rSelf.summary.trim(), '');
+  assert.match(fSelf.logs.map(l => l.chunk).join(''), /self-authored/);
   assert.equal(fSelf.calls.filter(c => c.url === ENDPOINT).length, 0);
 });
 
@@ -429,13 +430,26 @@ test('rejects pong and configured receipt texts/prefixes', async () => {
   }
 });
 
-test('ignores internal watchdog wakeReason like issue_disposition_repair without calling A2A', async () => {
+test('ignores internal watchdog wakeReason like issue_disposition_repair without calling A2A or publishing a comment', async () => {
   const f = makeFixture({
     context: { wakeReason: 'issue_disposition_repair', issueId: ISSUE_ID },
   });
   const r = await f.adapter.execute(f.ctx);
   assert.equal(r.exitCode, 0);
-  assert.match(r.summary, /issue_disposition_repair/);
+  // Empty summary: Paperclip posts any non-empty summary as an issue comment.
+  assert.equal(r.summary.trim(), '');
+  assert.equal(f.calls.length, 0);
+  assert.match(f.logs.map(l => l.chunk).join(''), /issue_disposition_repair/);
+});
+
+test('assigned_only mode ignores a comment wake without a publishable summary', async () => {
+  const f = makeFixture({
+    config: { wakeMode: 'assigned_only' },
+    context: { wakeReason: 'issue_commented', issueId: ISSUE_ID },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.summary.trim(), '');
   assert.equal(f.calls.length, 0);
 });
 
@@ -625,4 +639,39 @@ test('supports Paperclip skills catalog, instructions bundle, and onHireApproved
     { endpoint: ENDPOINT },
   );
   assert.equal(hired.ok, true);
+});
+
+test('silent no-op awaits async onLog and stays silent for duplicate run and terminal issue', async () => {
+  // Async onLog must finish before execute() resolves
+  let logSettled = false;
+  const fAsync = makeFixture({ context: { wakeReason: 'issue_disposition_repair', issueId: ISSUE_ID } });
+  fAsync.ctx.onLog = async (stream, chunk) => {
+    await new Promise(r => setTimeout(r, 15));
+    logSettled = true;
+    fAsync.logs.push({ stream, chunk });
+  };
+  const rAsync = await fAsync.adapter.execute(fAsync.ctx);
+  assert.equal(rAsync.exitCode, 0);
+  assert.equal(rAsync.summary.trim(), '');
+  assert.equal(logSettled, true);
+
+  // Already-posted run stays silent
+  const fDup = makeFixture({
+    comments: [{ id: 'c-prev', authorAgentId: AGENT_ID, body: `Done\n\n<!-- a2a-run:${RUN_ID} -->` }],
+  });
+  const rDup = await fDup.adapter.execute(fDup.ctx);
+  assert.equal(rDup.exitCode, 0);
+  assert.equal(rDup.summary.trim(), '');
+  assert.match(fDup.logs.map(l => l.chunk).join(''), /already posted/);
+  assert.equal(fDup.calls.filter(c => c.url === ENDPOINT).length, 0);
+
+  // Terminal issue stays silent
+  const fDone = makeFixture({
+    issue: { id: ISSUE_ID, companyId: COMPANY_ID, title: 'Closed', description: 'Done', status: 'done', assigneeAgentId: AGENT_ID },
+  });
+  const rDone = await fDone.adapter.execute(fDone.ctx);
+  assert.equal(rDone.exitCode, 0);
+  assert.equal(rDone.summary.trim(), '');
+  assert.match(fDone.logs.map(l => l.chunk).join(''), /terminal status/);
+  assert.equal(fDone.calls.filter(c => c.url === ENDPOINT).length, 0);
 });
