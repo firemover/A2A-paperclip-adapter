@@ -660,19 +660,19 @@ export function createA2AAdapter({
         });
       }
 
-      // Wake policy. A filtered wake is a no-op: exit 0, no A2A call, and an
-      // EMPTY summary. Paperclip's heartbeat finalizer publishes a non-empty
-      // resultJson.summary as an issue comment (legacy_adapter_summary_compatibility).
-      // The reason stays in the run log via onLog, never on the issue thread.
-      const ignoredWake = (mode) => {
-        log(`[a2a] No external work: wakeReason "${wakeReason}" ignored in ${mode} mode`);
+      // Silent no-op helper: exit 0, empty summary, and awaited onLog entry.
+      // Paperclip's heartbeat finalizer publishes any non-empty resultJson.summary
+      // as an issue comment (legacy_adapter_summary_compatibility), so no-op reasons
+      // must stay in the run log and never on the issue thread.
+      const silentNoop = async (reason) => {
+        await log(`[a2a] ${reason}`);
         return makeResult(0, '');
       };
       if (config.wakeMode === 'assigned_only' && wakeReason !== 'issue_assigned') {
-        return ignoredWake('assigned_only');
+        return await silentNoop(`No external work: wakeReason "${wakeReason}" ignored in assigned_only mode`);
       }
       if (config.wakeMode === 'issues' && !ISSUE_WAKE_REASONS.has(wakeReason) && !(wakeReason === 'manual' && issueId)) {
-        return ignoredWake('issues');
+        return await silentNoop(`No external work: wakeReason "${wakeReason}" ignored in issues mode`);
       }
 
       let activeTaskId = null;
@@ -763,7 +763,7 @@ export function createA2AAdapter({
               c => c?.authorAgentId === ctx.agent?.id && typeof c?.body === 'string' && c.body.includes(runMarker),
             );
             if (alreadyPosted) {
-              return makeResult(0, 'This run already posted its result');
+              return await silentNoop('This run already posted its result');
             }
           }
 
@@ -773,10 +773,10 @@ export function createA2AAdapter({
               : comments.at(-1);
 
             if (!triggerComment || !readString(triggerComment.body)) {
-              return makeResult(0, 'No actionable comment body found for comment wake');
+              return await silentNoop('No actionable comment body found for comment wake');
             }
             if (ctx.agent?.id && triggerComment.authorAgentId === ctx.agent.id) {
-              return makeResult(0, 'Skipped self-authored comment to prevent reply loop');
+              return await silentNoop('Skipped self-authored comment to prevent reply loop');
             }
             briefText = triggerComment.body.trim();
             promptText = buildCommentPrompt({
@@ -788,7 +788,7 @@ export function createA2AAdapter({
           } else {
             // Assignment or manual issue wake
             if (['done', 'cancelled'].includes(issue.status)) {
-              return makeResult(0, `Issue is already in terminal status "${issue.status}"`);
+              return await silentNoop(`Issue is already in terminal status "${issue.status}"`);
             }
             if (issue.assigneeAgentId === ctx.agent?.id && ['todo', 'in_progress'].includes(issue.status)) {
               try {
