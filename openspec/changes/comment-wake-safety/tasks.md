@@ -1,11 +1,13 @@
 ## Implementation and verification
 - [x] Preserve legacy diagnostic behavior when durable processing is disabled.
 - [x] Add an opt-in SQLite journal, immutable future-initialized cutover and fail-closed missing-file handling.
-- [x] Register a batch transactionally, serialize issue processing, retain unknown outcomes and quarantined events.
-- [x] Cover journal claim races, interrupted batch, migration rejection and adapter assignment/coalescing/self-comment cases with local tests.
+- [x] Register explicit IDs transactionally, verify in the same transaction that acquires the single issue lock, and drain all pending events under it.
+- [x] Cover journal claim races, crash safety, verification/quarantine, ordering, assignment repeat, concurrent wakes and status-update failure with local tests.
 - [x] Add a local test for two overlapping adapter executions against one journal.
-- [ ] Define and test operator reconciliation, including release of retained locks and pending IDs, with separate evidence for already performed external actions.
-- [ ] Preserve and verify A2A session continuity after a partial-success batch and later error.
+- [x] Keep a posted comment completed when a later status update fails; report the failure.
+- [x] Use the verified comment snapshot for dispatch and a comment-ID reply marker.
 - [ ] Verify on the installed Paperclip consumer and the actual deployment environment; no production test or rollout has been performed.
-- [ ] Exercise package/install paths, absent Python, abrupt process kill and multi-process overlapping adapter execution; current tests use local mocks and a subprocess-level journal race.
+- [ ] Exercise package/install paths, absent Python, abrupt process kill and multi-process overlapping adapter execution beyond the unit race.
+- [ ] Define and test operator reconciliation for unresolved claims (operator_resolve / operator_unlock exist; no resubmission tool).
+- [ ] Preserve and verify A2A session continuity after a partial-success batch and later error.
 - [ ] Verify coordinated old-worker drain, same-journal custody and cutover operation before enablement; restore/backup policy remains an operational requirement.

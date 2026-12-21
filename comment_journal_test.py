@@ -5,13 +5,20 @@ import unittest
 from comment_journal import CommentJournal
 
 CUTOVER = '2099-12-21T12:00:00Z'
-KEY = ('company', 'agent', 'issue', 'comment')
+PREFIX = ('company', 'agent', 'issue')
+KEY = (*PREFIX, 'comment')
+ITEM = dict(id='comment', createdAt='2099-12-21T12:01:00Z', verified=True)
 
 
-def race(path, gate, output):
+def item(ident, created='2099-12-21T12:01:00Z'):
+    return dict(id=ident, createdAt=created, verified=True)
+
+
+def race(path, gate, output, token):
     journal = CommentJournal(path, CUTOVER)
     gate.wait()
-    output.put(journal.claim(KEY, '2099-12-21T12:01:00Z', verified=True)[0])
+    claim = journal.claim_next(PREFIX, token)
+    output.put('claimed' if claim else 'none')
     journal.close()
 
 
@@ -24,34 +31,46 @@ class JournalTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def open(self):
+        return CommentJournal(self.path, CUTOVER)
+
     def test_claim_complete_and_scoping(self):
-        j = CommentJournal(self.path, CUTOVER)
-        state, token, _ = j.claim(KEY, '2099-12-21T12:01:00Z', verified=True)
-        self.assertEqual(state, 'claimed')
-        self.assertEqual(j.claim(KEY, '2099-12-21T12:01:00Z', verified=True)[0], 'in_flight_or_unknown')
-        self.assertFalse(j.complete(KEY, 'wrong'))
-        self.assertTrue(j.complete(KEY, token))
-        self.assertFalse(j.complete(KEY, token))
-        self.assertEqual(j.claim(KEY, '2099-12-21T12:01:00Z', verified=True)[0], 'completed')
-        self.assertEqual(j.claim(('company', 'other-agent', 'issue', 'comment'), '2099-12-21T12:01:00Z', verified=True)[0], 'claimed')
+        j = self.open()
+        j.register(PREFIX, ['comment'])
+        accepted = j.accept(PREFIX, [ITEM])
+        self.assertTrue(accepted['token'])
+        claimed = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual((claimed['kind'], claimed['id']), ('comment', 'comment'))
+        self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
+        self.assertFalse(j.complete_comment(KEY, 'wrong'))
+        self.assertTrue(j.complete_comment(KEY, claimed['token']))
+        self.assertFalse(j.complete_comment(KEY, claimed['token']))
+        self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
+        self.assertTrue(j.end(PREFIX, accepted['token'])['released'])
         j.close()
 
-    def test_quarantine_is_sticky(self):
-        j = CommentJournal(self.path, CUTOVER)
-        for i, (date, verified, reason) in enumerate([
-            ('2099-12-21T11:59:59Z', True, 'before_cutover'),
-            (None, True, 'missing_or_invalid_time'),
-            ('2099-12-21T12:01:00', True, 'missing_or_invalid_time'),
-            ('2099-12-21T12:01:00Z', False, 'unverified'),
-        ]):
-            key = (*KEY[:3], str(i))
-            self.assertEqual(j.claim(key, date, verified=verified), ('quarantined', None, reason))
-            self.assertEqual(j.claim(key, '2099-12-22T00:00:00Z', verified=True), ('quarantined', None, reason))
-        self.assertEqual(j.claim(KEY, CUTOVER, verified=True)[0], 'claimed')
+    def test_quarantine_is_sticky_and_does_not_block(self):
+        j = self.open()
+        ids = ['before', 'undated', 'unverified', 'wrong', 'good']
+        j.register(PREFIX, ids)
+        accepted = j.accept(PREFIX, [
+            item('before', '2000-01-01T00:00:00Z'),
+            dict(id='undated', verified=True, createdAt=None),
+            dict(id='unverified', verified=False, createdAt=CUTOVER),
+            dict(id='wrong', verified=False, createdAt=CUTOVER),
+            item('good'),
+        ])
+        self.assertEqual([row[0] for row in accepted['quarantined']], ['before', 'undated', 'unverified', 'wrong'])
+        self.assertEqual(accepted['pending'], 1)
+        self.assertEqual(j.claim_next(PREFIX, accepted['token'])['id'], 'good')
+        # A second verification never changes a quarantined row.
+        j.accept(PREFIX, [item('before', CUTOVER)])
+        rows = dict(j.db.execute('SELECT comment,state FROM comments'))
+        self.assertEqual(rows['before'], 'quarantined')
         j.close()
 
     def test_cutover_is_immutable_and_normalized(self):
-        j = CommentJournal(self.path, CUTOVER)
+        j = self.open()
         j.close()
         CommentJournal(self.path, '2099-12-21T13:00:00+01:00').close()
         with self.assertRaises(ValueError):
@@ -70,109 +89,104 @@ class JournalTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             CommentJournal(self.path, CUTOVER, initialize=True)
 
-    def test_claim_survives_process_death(self):
-        j = CommentJournal(self.path, CUTOVER)
-        state, token, _ = j.claim(KEY, CUTOVER, verified=True)
-        self.assertEqual(state, 'claimed')
+    def test_claim_survives_process_death_and_blocks_other_workers(self):
+        j = self.open()
+        j.register(PREFIX, ['comment'])
+        accepted = j.accept(PREFIX, [ITEM])
+        claim = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(claim['id'], 'comment')
         j.close()
-        j = CommentJournal(self.path, CUTOVER)
-        self.assertEqual(j.claim(KEY, CUTOVER, verified=True), ('in_flight_or_unknown', None, None))
-        j.close()
-
-    def test_batch_registration_survives_interruption_and_locks_issue(self):
-        j = CommentJournal(self.path, CUTOVER)
-        items = [dict(id='first', createdAt='2099-12-21T12:01:00Z', verified=True),
-                 dict(id='second', createdAt='2099-12-21T12:02:00Z', verified=True)]
-        batch = j.begin_batch(KEY[:3], items)
-        self.assertIsNotNone(batch)
-        self.assertEqual(j.claim_pending((*KEY[:3], 'first'), batch['token'], ['first', 'second'])[0], 'claimed')
-        j.close()  # simulate crash while handling the first event
-        j = CommentJournal(self.path, CUTOVER)
-        self.assertIsNone(j.begin_batch(KEY[:3], [dict(id='third', createdAt=CUTOVER, verified=True)]))
-        rows = dict(j.db.execute('SELECT comment,state FROM comments'))
-        self.assertEqual(rows, {'first': 'claimed', 'second': 'pending', 'third': 'pending'})
+        j = self.open()
+        again = j.accept(PREFIX, [])
+        self.assertIsNone(again['token'])
+        self.assertEqual(again['claimed'], 1)
         with self.assertRaises(ValueError):
-            j.claim_pending((*KEY[:3], 'second'), 'not-the-lock-token', ['first', 'second'])
+            j.claim_next(PREFIX, 'not-the-lock-token')
+        self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
+        self.assertEqual(j.end(PREFIX, accepted['token']), {'released': False, 'pending': 0, 'claimed': 1})
         j.close()
 
-    def test_batch_quarantine_and_lock_scope(self):
-        j = CommentJournal(self.path, CUTOVER)
-        items = [dict(id='old', createdAt='2098-01-01T00:00:00Z', verified=True),
-                 dict(id='new', createdAt=CUTOVER, verified=True)]
-        token = j.begin_batch(KEY[:3], items)['token']
-        self.assertEqual(j.claim_pending((*KEY[:3], 'old'), token, ['old', 'new'])[0], 'quarantined')
-        self.assertIsNotNone(j.begin_batch(('company', 'agent', 'other'), items))
-        self.assertFalse(j.end_batch(KEY[:3], 'wrong'))
-        self.assertFalse(j.end_batch(KEY[:3], token))
-        self.assertIn(KEY[:3], j.list_open())
+    def test_order_and_concurrent_registration_drain_under_lock(self):
+        j = self.open()
+        j.register(PREFIX, ['late', 'early'])
+        accepted = j.accept(PREFIX, [item('late', '2099-12-21T12:03:00Z'), item('early', '2099-12-21T12:01:00Z')])
+        first = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(first['id'], 'early')
+        # A second wake registers while the first worker holds the lock.
+        j.register(PREFIX, ['mid'])
+        second_wake = j.accept(PREFIX, [item('mid', '2099-12-21T12:02:00Z')])
+        self.assertIsNone(second_wake['token'])
+        self.assertEqual(second_wake['pending'], 2)
+        self.assertTrue(j.complete_comment((*PREFIX, 'early'), first['token']))
+        second = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(second['id'], 'mid')
+        self.assertTrue(j.complete_comment((*PREFIX, 'mid'), second['token']))
+        third = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(third['id'], 'late')
+        self.assertTrue(j.complete_comment((*PREFIX, 'late'), third['token']))
+        self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
+        self.assertTrue(j.end(PREFIX, accepted['token'])['released'])
         j.close()
 
-    def test_concurrent_different_ids_operator_recovery_and_crash(self):
-        j = CommentJournal(self.path, CUTOVER)
-        prefix = KEY[:3]
-        item = lambda ident: dict(id=ident, createdAt=CUTOVER, verified=True)
-        first = j.begin_batch(prefix, [item('a')])
-        state, token, _ = j.claim_pending((*prefix, 'a'), first['token'], ['a'])
-        self.assertIsNone(j.begin_batch(prefix, [item('b')]))
-        self.assertEqual(state, 'claimed')
-        self.assertTrue(j.complete((*prefix, 'a'), token))
-        self.assertFalse(j.end_batch(prefix, first['token']))
-        j.close()  # crash; the lock and B remain observable after reopen
-        j = CommentJournal(self.path, CUTOVER)
-        self.assertIn(prefix, j.list_open())
-        status = j.status(prefix)
-        self.assertEqual([(r[0], r[1]) for r in status['comments']], [('b', 'pending')])
-        self.assertFalse(j.operator_unlock(prefix, 'wrong'))
-        self.assertTrue(j.operator_unlock(prefix, status['lock']))
-        second = j.begin_batch(prefix, [item('b')])
-        state, token, _ = j.claim_pending((*prefix, 'b'), second['token'], ['b'])
-        self.assertEqual(state, 'claimed')
-        j.close()  # uncertain external effect must not be replayed automatically
-        j = CommentJournal(self.path, CUTOVER)
+    def test_assignment_requests_repeat_and_release(self):
+        j = self.open()
+        j.request_assignment(PREFIX)
+        accepted = j.accept(PREFIX, [])
+        claim = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(claim['kind'], 'assignment')
+        j.request_assignment(PREFIX)  # duplicate request while in flight is ignored
+        self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
+        self.assertTrue(j.release_assignment(PREFIX, claim['token']))
+        again = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(again['kind'], 'assignment')
+        self.assertTrue(j.complete_assignment(PREFIX, again['token']))
+        self.assertTrue(j.end(PREFIX, accepted['token'])['released'])
+        # A later assignment wake requests work again after completion.
+        j.request_assignment(PREFIX)
+        later = j.accept(PREFIX, [])
+        self.assertIsNotNone(j.claim_next(PREFIX, later['token']))
+        j.close()
+
+    def test_released_claim_is_claimable_again(self):
+        j = self.open()
+        j.register(PREFIX, ['a'])
+        accepted = j.accept(PREFIX, [item('a')])
+        claim = j.claim_next(PREFIX, accepted['token'])
+        self.assertTrue(j.release_comment((*PREFIX, 'a'), claim['token']))
+        again = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(again['id'], 'a')
+        self.assertTrue(j.complete_comment((*PREFIX, 'a'), again['token']))
+        self.assertTrue(j.end(PREFIX, accepted['token'])['released'])
+        j.close()
+
+    def test_abandon_and_operator_recovery(self):
+        j = self.open()
+        j.register(PREFIX, ['a', 'b'])
+        accepted = j.accept(PREFIX, [item('a'), item('b', '2099-12-21T12:02:00Z')])
+        first = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(j.end(PREFIX, accepted['token']), {'released': False, 'pending': 1, 'claimed': 1})
         with self.assertRaises(ValueError):
-            j.operator_unlock(prefix, second['token'])
-        self.assertFalse(j.operator_resolve(prefix, 'comment', 'b', 'quarantined', 'completed'))
-        self.assertTrue(j.operator_resolve(prefix, 'comment', 'b', 'claimed', 'completed'))
-        self.assertTrue(j.operator_unlock(prefix, second['token']))
-        self.assertNotIn(prefix, j.list_open())
-        j.close()
-
-    def test_assignment_only_serialized_and_persistent(self):
-        j = CommentJournal(self.path, CUTOVER)
-        prefix = KEY[:3]
-        first = j.begin_batch(prefix, [], assignment=True)
-        state, token = j.claim_assignment(prefix, first['token'], [])
-        self.assertIsNone(j.begin_batch(prefix, [dict(id='b', createdAt=CUTOVER, verified=True)]))
-        self.assertEqual(state, 'claimed')
-        self.assertTrue(j.complete_assignment(prefix, token))
-        self.assertFalse(j.end_batch(prefix, first['token']))
-        self.assertTrue(j.operator_unlock(prefix, first['token']))
-        self.assertIsNone(j.begin_batch(prefix, [], assignment=True))
-        repeat = j.begin_batch(prefix, [dict(id='b', createdAt=CUTOVER, verified=True)], assignment=True)
-        self.assertEqual(j.claim_assignment(prefix, repeat['token'], ['b'])[0], 'completed')
-        state, token, _ = j.claim_pending((*prefix, 'b'), repeat['token'], ['b'])
-        self.assertEqual(state, 'claimed')
-        self.assertTrue(j.complete((*prefix, 'b'), token))
-        self.assertTrue(j.end_batch(prefix, repeat['token']))
-        j.close()
-
-    def test_concurrent_new_id_blocks_further_claims(self):
-        j = CommentJournal(self.path, CUTOVER)
-        prefix = KEY[:3]
-        item = lambda ident: dict(id=ident, createdAt=CUTOVER, verified=True)
-        batch = j.begin_batch(prefix, [item('a')], assignment=True)
-        j.register_batch(prefix, ['b'])
-        self.assertEqual(j.claim_assignment(prefix, batch['token'], ['a'])[0], 'queue_changed')
-        self.assertEqual(j.claim_pending((*prefix, 'a'), batch['token'], ['a'])[0], 'queue_changed')
-        self.assertEqual(j.status(prefix)['comments'][0][1], 'pending')
-        self.assertFalse(j.end_batch(prefix, batch['token']))
+            j.operator_unlock(PREFIX, accepted['token'])
+        self.assertFalse(j.abandon(PREFIX, accepted['token']))
+        self.assertTrue(j.release_comment((*PREFIX, 'a'), first['token']))
+        self.assertTrue(j.abandon(PREFIX, accepted['token']))
+        self.assertEqual(j.list_open(), [PREFIX])
+        # operator resolves an uncertain claim to completed and unlocks
+        accepted2 = j.accept(PREFIX, [])
+        claim = j.claim_next(PREFIX, accepted2['token'])
+        self.assertTrue(j.operator_resolve(PREFIX, 'comment', claim['id'], 'claimed', 'completed'))
+        self.assertTrue(j.operator_unlock(PREFIX, accepted2['token']))
+        self.assertEqual(j.status(PREFIX)['lock'], None)
         j.close()
 
     def test_two_processes_claim_only_once(self):
-        CommentJournal(self.path, CUTOVER).close()
+        j = self.open()
+        j.register(PREFIX, ['comment'])
+        accepted = j.accept(PREFIX, [ITEM])
+        j.close()
         gate = multiprocessing.Event()
         output = multiprocessing.Queue()
-        processes = [multiprocessing.Process(target=race, args=(self.path, gate, output)) for _ in range(8)]
+        processes = [multiprocessing.Process(target=race, args=(self.path, gate, output, accepted['token'])) for _ in range(8)]
         for process in processes:
             process.start()
         gate.set()
@@ -181,7 +195,48 @@ class JournalTest(unittest.TestCase):
             process.join(15)
             self.assertEqual(process.exitcode, 0)
         self.assertEqual(results.count('claimed'), 1)
-        self.assertEqual(results.count('in_flight_or_unknown'), 7)
+        self.assertEqual(results.count('none'), 7)
+
+
+    def test_verified_snapshot_is_stored_and_returned(self):
+        j = self.open()
+        j.register(PREFIX, ['c'])
+        accepted = j.accept(PREFIX, [dict(id='c', createdAt=CUTOVER, verified=True, body='original body', author='agent-x')])
+        claim = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual((claim['body'], claim['author']), ('original body', 'agent-x'))
+        j.close()
+
+    def test_quarantine_visibility_and_assignment_resolution(self):
+        j = self.open()
+        j.register(PREFIX, ['bad'])
+        accepted = j.accept(PREFIX, [dict(id='bad', verified=False, createdAt=CUTOVER)])
+        self.assertIsNotNone(accepted['token'])
+        self.assertEqual(j.list_open(), [PREFIX])
+        self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
+        self.assertTrue(j.end(PREFIX, accepted['token'])['released'])
+        self.assertEqual(j.list_open(), [PREFIX])
+        self.assertTrue(j.operator_resolve(PREFIX, 'comment', 'bad', 'quarantined', 'completed'))
+        self.assertEqual(j.list_open(), [])
+        j.request_assignment(PREFIX)
+        acc = j.accept(PREFIX, [])
+        claim = j.claim_next(PREFIX, acc['token'])
+        self.assertEqual(claim['kind'], 'assignment')
+        self.assertTrue(j.operator_resolve(PREFIX, 'assignment', None, 'claimed', 'completed'))
+        self.assertIsNone(j.status(PREFIX)['assignment'])
+        self.assertTrue(j.operator_unlock(PREFIX, acc['token']))
+        self.assertIsNone(j.status(PREFIX)['lock'])
+        j.close()
+
+    def test_claim_next_excludes_failed_items(self):
+        j = self.open()
+        j.register(PREFIX, ['a', 'b'])
+        accepted = j.accept(PREFIX, [item('a'), item('b', '2099-12-21T12:02:00Z')])
+        first = j.claim_next(PREFIX, accepted['token'])
+        self.assertEqual(first['id'], 'a')
+        self.assertTrue(j.release_comment((*PREFIX, 'a'), first['token']))
+        second = j.claim_next(PREFIX, accepted['token'], ['a'])
+        self.assertEqual(second['id'], 'b')
+        j.close()
 
 
 if __name__ == '__main__':

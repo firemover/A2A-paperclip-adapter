@@ -1,5 +1,7 @@
-// Opt-in orchestration for explicit comment wake IDs. The SQLite subprocess
-// journal never releases a claimed event automatically after an uncertain run.
+// Opt-in durable comment queue. A single issue lock serializes workers; the
+// holder drains every pending verified event. Claims are never retried
+// automatically because a claim may also hide a dispatched request whose
+// response never arrived.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -23,7 +25,7 @@ function journal(input) {
   });
 }
 
-export async function processDurableComments({ ctx, config, issueId, wakeReason, fetcher, readBoundedJson, executeAssignment, executeOne, log, clock = Date.now }) {
+export async function processDurableComments({ ctx, config, issueId, wakeReason, isAssignmentWake = false, fetcher, readBoundedJson, executeAssignment, executeOne, log, clock = Date.now }) {
   const context = ctx.context || {};
   const scalar = config.wakeMode === 'assigned_only' ? [] : [context.commentId, context.wakeCommentId].filter(x => x != null);
   const list = config.wakeMode === 'assigned_only' || context.wakeCommentIds == null ? [] : context.wakeCommentIds;
@@ -34,13 +36,14 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   const commentReason = ['issue_commented', 'issue_mentioned', 'issue_reopened_via_comment'].includes(wakeReason);
   if (!ids.length) {
     if (commentReason) throw new Error('Comment wake has no explicit comment ID; quarantined from dispatch');
-    if (!executeAssignment) return null;
+    if (!isAssignmentWake) return null;
   }
   if (!issueId || !ctx.agent?.id || !ctx.agent?.companyId || !ctx.authToken) throw new Error('Comment wake missing issue, company, agent, or scoped authentication');
   if (clock() < Date.parse(config.commentCutover)) throw new Error('Comment journal cutover has not yet been reached; no dispatch');
   const prefix = [ctx.agent.companyId, ctx.agent.id, issueId];
   const args = { path: config.commentJournalPath, cutover: config.commentCutover };
-  await journal({ op: 'register_batch', ...args, prefix, ids, assignment: !!executeAssignment });
+  await journal({ op: 'register', ...args, prefix, ids });
+  if (isAssignmentWake) await journal({ op: 'request_assignment', ...args, prefix });
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(config.timeoutSec * 1000)]) : AbortSignal.timeout(config.timeoutSec * 1000);
   const get = async path => {
     const response = await fetcher(`${config.paperclipApiUrl}${path}`, {
@@ -54,77 +57,118 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   if (issue?.id !== issueId || issue?.companyId !== ctx.agent.companyId) throw new Error('Issue identity or company mismatch');
   const comments = await get(`/issues/${encoded}/comments`);
   if (!Array.isArray(comments)) throw new Error('Invalid comments response');
-  const keyed = new Map();
-  for (const id of ids) {
+  const items = ids.map(id => {
     const matches = comments.filter(c => c?.id === id);
-    keyed.set(id, matches.length === 1 ? matches[0] : null);
-  }
-  const items = ids.map(id => ({ id, comment: keyed.get(id) }));
-  const orderTime = comment => {
-    const value = comment?.createdAt;
-    if (typeof value !== 'string') return null;
-    const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
-    if (!match) return null;
-    const milliseconds = Date.parse(`${match[1]}${match[3]}`);
-    if (!Number.isFinite(milliseconds)) return null;
-    return BigInt(milliseconds) * 1000n + BigInt((match[2] || '').padEnd(6, '0'));
-  };
-  items.sort((a, b) => {
-    const ta = orderTime(a.comment), tb = orderTime(b.comment);
-    if (ta === null || tb === null) return ta === tb ? a.id.localeCompare(b.id) : ta === null ? -1 : 1;
-    return ta < tb ? -1 : ta > tb ? 1 : a.id.localeCompare(b.id);
+    const comment = matches.length === 1 ? matches[0] : null;
+    return {
+      id,
+      verified: !!comment && (comment.issueId == null || comment.issueId === issueId) &&
+        (comment.companyId == null || comment.companyId === ctx.agent.companyId) &&
+        typeof comment.body === 'string' && !!comment.body.trim(),
+      createdAt: typeof comment?.createdAt === 'string' ? comment.createdAt : null,
+      body: typeof comment?.body === 'string' ? comment.body : null,
+      author: typeof comment?.authorAgentId === 'string' ? comment.authorAgentId : null,
+    };
   });
-  const batch = items.map(({ id, comment }) => ({ id, createdAt: orderTime(comment) === null ? null : comment.createdAt,
-    verified: !!comment && (comment.issueId == null || comment.issueId === issueId) &&
-      (comment.companyId == null || comment.companyId === ctx.agent.companyId) &&
-      typeof comment.body === 'string' && !!comment.body.trim() }));
-  const acquired = await journal({ op: 'begin_batch', ...args, prefix, items: batch, assignment: !!executeAssignment });
-  if (!acquired) return { exitCode: 1, signal: null, timedOut: false, summary: 'Comment wake requires reconciliation', errorMessage: 'Issue has an active or unknown batch; IDs recorded but not dispatched' };
-  const batchToken = acquired.token;
-  const blocked = acquired.states.findIndex(([state]) => state === 'quarantined' || state === 'claimed');
-  if (blocked !== -1) {
-    await log(`[a2a] Comment ${items[blocked].id} requires reconciliation: ${acquired.states[blocked].join(' ')}`);
-    return { exitCode: 1, signal: null, timedOut: false, summary: 'Comment wake requires reconciliation', errorMessage: 'Batch contains a quarantined or unknown event; lock retained' };
+  const accepted = await journal({ op: 'accept', ...args, prefix, items });
+  for (const [id, state, reason] of accepted.quarantined || []) {
+    await log(`[a2a] Comment ${id} requires reconciliation: ${state}${reason ? ` (${reason})` : ''}`);
   }
-  let lastResult = null, unresolved = false, uncertain = false;
-  let assignment = null;
-  if (executeAssignment) {
-    const [state, token] = await journal({ op: 'claim_assignment', ...args, prefix, batchToken, batchIds: ids });
-    if (state !== 'claimed') return { exitCode: 1, signal: null, timedOut: false, summary: 'Assignment requires reconciliation', errorMessage: `Assignment is ${state}; cannot establish whether this is a replay or new assignment; lock retained` };
-    assignment = await executeAssignment();
-    if (assignment?.exitCode !== 0) return assignment;
-    if (!await journal({ op: 'complete_assignment', ...args, prefix, token })) throw new Error('Assignment claim could not be completed; reconciliation required');
-  }
-  let lastSessionParams = assignment?.sessionParams || null;
-  for (const { id, comment } of items) {
-    const key = [...prefix, id];
-    const [state, token, reason] = await journal({ op: 'claim_pending', ...args, key, batchToken, batchIds: ids });
-    if (state === 'completed') continue;
-    if (state !== 'claimed') {
-      await log(`[a2a] Comment ${id} requires reconciliation: ${state}${reason ? ` (${reason})` : ''}`);
-      // Do not execute later events while an earlier event is unresolved.
-      unresolved = true;
-      uncertain = true;
-      break;
+  if (!accepted.token) {
+    if (accepted.claimed > 0) {
+      await log('[a2a] Comment wake recorded as pending; the issue lock is held with a claimed event that may need reconciliation');
+    } else {
+      await log('[a2a] Comment wake recorded as pending; another worker currently holds the issue lock');
     }
-    // Once claimed, even an error before network send is conservatively unknown.
+    return { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
+  }
+  const lock = accepted.token;
+
+  let lastResult = null;
+  let lastSessionParams = null;
+  let finalResult = null;
+  let failureResult = null;
+  const excludedIds = [];
+  let excludeAssignment = false;
+  const reconcile = (message) => ({
+    exitCode: 1, signal: null, timedOut: false,
+    summary: 'Comment wake requires reconciliation', errorMessage: message,
+    ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}),
+  });
+
+  while (true) {
+    const next = await journal({ op: 'claim_next', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
+    if (!next) {
+      const ended = await journal({ op: 'end', ...args, prefix, token: lock });
+      if (ended.released) break;
+      if (failureResult) {
+        // Only items this worker already failed before dispatch remain pending.
+        await journal({ op: 'abandon', ...args, prefix, token: lock });
+        return failureResult;
+      }
+      if (ended.pending > 0) continue;
+      await log(`[a2a] Issue has ${ended.claimed} claimed event(s) requiring reconciliation`);
+      return reconcile('Claimed events remain unresolved; issue lock retained');
+    }
+    let dispatched = false;
+    const onDispatch = () => { dispatched = true; };
+    let res;
+    if (next.kind === 'assignment') {
+      try {
+        res = await executeAssignment({ onDispatch });
+      } catch (err) {
+        res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
+      }
+      if (res?.exitCode === 0) {
+        if (!await journal({ op: 'complete_assignment', ...args, prefix, token: next.token })) throw new Error('Assignment claim could not be completed');
+        lastResult = res;
+        lastSessionParams = res.sessionParams || lastSessionParams;
+        continue;
+      }
+      if (!dispatched) {
+        // Keep draining other pending events; this request is retried by a later wake.
+        await journal({ op: 'release_assignment', ...args, prefix, token: next.token });
+        excludeAssignment = true;
+        failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Assignment execution failed' };
+        continue;
+      }
+      return reconcile(`${res?.errorMessage || 'Assignment execution failed'} (request was dispatched to A2A peer)`);
+    }
+    const id = next.id;
+    const comment = { id, body: typeof next.body === 'string' ? next.body : null, authorAgentId: next.author ?? null };
     if (comment.authorAgentId === ctx.agent.id) {
       await log(`[a2a] Skipped self-authored comment ${id}`);
-    } else {
-      lastResult = await executeOne(id, lastSessionParams);
-      if (lastResult.exitCode !== 0 || !lastResult.resultJson?.commentId) {
-        unresolved = true;
-        uncertain = true;
-        break;
-      }
-      lastSessionParams = lastResult.sessionParams || lastSessionParams;
+      await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token });
+      continue;
     }
-    if (!await journal({ op: 'complete', path: config.commentJournalPath, cutover: config.commentCutover, key, token })) {
-      throw new Error('Comment claim could not be completed; reconciliation required');
+    try {
+      res = await executeOne(id, comment, lastSessionParams, onDispatch);
+    } catch (err) {
+      res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
     }
+    if (res?.exitCode === 0) {
+      if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token })) throw new Error('Comment claim could not be completed');
+      lastResult = res;
+      lastSessionParams = res.sessionParams || lastSessionParams;
+      continue;
+    }
+    if (res?.resultJson?.commentId) {
+      // The reply was confirmed posted; a later failure (for example a status
+      // PATCH) is reported but does not make this comment event retryable.
+      if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token })) throw new Error('Comment claim could not be completed');
+      lastResult = res;
+      finalResult = res;
+      continue;
+    }
+    if (!dispatched) {
+      await journal({ op: 'release_comment', ...args, key: [...prefix, id], token: next.token });
+      excludedIds.push(id);
+      failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Comment execution failed' };
+      continue;
+    }
+    return reconcile(`${res?.errorMessage || 'Comment execution failed'} (request was dispatched to A2A peer)`);
   }
-  if (uncertain) return { exitCode: 1, signal: null, timedOut: false, summary: 'Comment wake requires reconciliation', errorMessage: 'An external outcome is unknown; batch lock retained', ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}) };
-  if (!await journal({ op: 'end_batch', ...args, prefix, batchToken })) return { exitCode: 1, signal: null, timedOut: false, summary: 'Comment wake requires reconciliation', errorMessage: 'Additional queued or unresolved events; issue lock retained; inspect operator queue', ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}) };
-  if (unresolved) return { exitCode: 1, signal: null, timedOut: false, summary: 'Comment wake requires reconciliation', errorMessage: 'One or more comment events are quarantined' };
-  return lastResult || assignment || { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
+  if (failureResult) return failureResult;
+  if (finalResult) return finalResult;
+  return lastResult || { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
 }

@@ -696,15 +696,23 @@ export function createA2AAdapter({
           // when Paperclip coalesces comment IDs into it. A recovery or other
           // unrelated primary reason may still carry coalesced comment IDs.
           const wakeIds = explicitWakeIds;
+          const dispatchHook = (callback) => (typeof callback === 'function'
+            ? { onDispatch: () => { callback(); ctx.onDispatch?.(); } }
+            : {});
           const commentsResult = await processDurableComments({
             ctx, config, issueId, wakeReason, fetcher, readBoundedJson, log, clock,
-            executeAssignment: wakeReason === 'issue_assigned'
-              ? () => adapter.execute({ ...ctx, [durableChild]: { assignment: true, wakeIds } })
-              : null,
-            executeOne: (commentId, sessionParams) => adapter.execute({
+            isAssignmentWake: wakeReason === 'issue_assigned',
+            executeAssignment: (hooks = {}) => adapter.execute({
               ...ctx,
+              ...dispatchHook(hooks.onDispatch),
+              context: { ...ctx.context, wakeReason: 'issue_assigned' },
+              [durableChild]: { assignment: true, wakeIds },
+            }),
+            executeOne: (commentId, verifiedComment, sessionParams, onDispatch) => adapter.execute({
+              ...ctx,
+              ...dispatchHook(onDispatch),
               [durableChild]: { commentId, wakeIds },
-              context: { ...ctx.context, wakeReason: 'issue_commented', commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] },
+              context: { ...ctx.context, wakeReason: 'issue_commented', commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], ...(verifiedComment ? { verifiedComment } : {}) },
               runtime: sessionParams ? { ...ctx.runtime, sessionParams } : ctx.runtime,
             }),
           });
@@ -794,8 +802,11 @@ export function createA2AAdapter({
         let promptText = '';
         let briefText = '';
         const childCommentId = ctx[durableChild]?.commentId;
-        const commentMarker = childCommentId ? `:comment:${createHash('sha256').update(childCommentId).digest('hex')}` : '';
-        const runMarker = `<!-- a2a-run:${ctx.runId}${commentMarker} -->`;
+        // A durable comment child is identified by its comment ID, not by the
+        // run: a retry after a lost confirmation finds the already posted reply.
+        const runMarker = childCommentId
+          ? `<!-- a2a-run:comment:${createHash('sha256').update(childCommentId).digest('hex')} -->`
+          : `<!-- a2a-run:${ctx.runId} -->`;
         const existingContextId = resolveSessionContextId(ctx.runtime, config, issueId);
 
         if (issueId) {
@@ -819,9 +830,14 @@ export function createA2AAdapter({
           }
 
           if (COMMENT_WAKE_REASONS.has(wakeReason)) {
-            const triggerComment = wakeCommentId
+            // The durable queue dispatches the snapshot it verified. Using it
+            // here closes the edit/delete race between verification and send.
+            const verifiedSnapshot = ctx.context?.verifiedComment && ctx.context.verifiedComment.id === wakeCommentId
+              ? ctx.context.verifiedComment
+              : null;
+            const triggerComment = verifiedSnapshot || (wakeCommentId
               ? comments.find(c => c?.id === wakeCommentId)
-              : comments.at(-1);
+              : comments.at(-1));
 
             if (!triggerComment || !readString(triggerComment.body)) {
               return await silentNoop('No actionable comment body found for comment wake');
@@ -845,8 +861,10 @@ export function createA2AAdapter({
             // send it to the peer unless the current owner is this agent and
             // Paperclip authoritatively accepts checkout for this run.
             const currentIssue = await paperclipRequest(`/issues/${issueId}`);
-            if (!ctx.agent?.id || currentIssue?.id !== issueId || currentIssue.assigneeAgentId !== ctx.agent.id || !['todo', 'in_progress'].includes(currentIssue.status)) {
-              throw new A2ABoundaryError('Assignment owner or status changed before checkout', 'STALE_ASSIGNMENT');
+            if (currentIssue?.id !== issueId || currentIssue.assigneeAgentId !== ctx.agent.id || !['todo', 'in_progress'].includes(currentIssue.status)) {
+              // A repeated assignment wake for an issue that is already waiting
+              // for review (or assigned elsewhere) has nothing to deliver.
+              return await silentNoop(`Assignment wake is stale: issue status "${currentIssue?.status}" or assignee changed before checkout`);
             }
             await paperclipRequest(`/issues/${issueId}/checkout`, {
               agentId: ctx.agent.id,
@@ -1062,7 +1080,24 @@ export function createA2AAdapter({
             try {
               await paperclipRequest(`/issues/${issueId}`, { status: config.completeStatus }, 'PATCH');
             } catch (err) {
-              await log(`[a2a] Status update to ${config.completeStatus} skipped: ${err instanceof Error ? err.message : String(err)}`);
+              const detail = err instanceof Error ? err.message : String(err);
+              await log(`[a2a] Status update to ${config.completeStatus} failed: ${detail}`, 'stderr');
+              return makeResult(1, `A2A response posted, but issue status update to ${config.completeStatus} failed`, {
+                sessionParams: nextSessionParams,
+                sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
+                ...(billing || {}),
+                errorMessage: `Status update to ${config.completeStatus} failed after posting comment${commentId ? ` ${commentId}` : ''}: ${detail}`,
+                resultJson: {
+                  state: 'completed',
+                  agentCardName,
+                  taskId: outcome.taskId,
+                  contextId: outcome.contextId,
+                  commentId,
+                  issueId,
+                  statusUpdateFailed: true,
+                  ...(actionResults.length > 0 ? { actions: actionResults } : {}),
+                },
+              });
             }
           }
         }
