@@ -20,7 +20,7 @@
     "adapterUiParser": "1"
   },
   "scripts": {
-    "test": "node --test bridge.test.mjs a2a-adapter.test.mjs",
+    "test": "node --test bridge.test.mjs a2a-adapter.test.mjs durable-comment-wakes.test.mjs",
     "test:a2a": "node --test a2a-adapter.test.mjs",
     "test:journal": "python3 -B -m unittest -v comment_journal_test",
     "test:continuum": "node --test bridge.test.mjs",

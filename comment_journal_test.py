@@ -169,7 +169,8 @@ class JournalTest(unittest.TestCase):
             j.operator_unlock(PREFIX, accepted['token'])
         self.assertFalse(j.abandon(PREFIX, accepted['token']))
         self.assertTrue(j.release_comment((*PREFIX, 'a'), first['token']))
-        self.assertTrue(j.abandon(PREFIX, accepted['token']))
+        self.assertFalse(j.abandon(PREFIX, accepted['token']))
+        self.assertTrue(j.abandon(PREFIX, accepted['token'], ['a', 'b']))
         self.assertEqual(j.list_open(), [PREFIX])
         # operator resolves an uncertain claim to completed and unlocks
         accepted2 = j.accept(PREFIX, [])
@@ -177,6 +178,39 @@ class JournalTest(unittest.TestCase):
         self.assertTrue(j.operator_resolve(PREFIX, 'comment', claim['id'], 'claimed', 'completed'))
         self.assertTrue(j.operator_unlock(PREFIX, accepted2['token']))
         self.assertEqual(j.status(PREFIX)['lock'], None)
+        j.close()
+
+    def test_abandon_does_not_strand_concurrent_verified_arrival(self):
+        j = self.open()
+        j.register(PREFIX, ['failed'])
+        acc = j.accept(PREFIX, [item('failed')])
+        claim = j.claim_next(PREFIX, acc['token'])
+        j.release_comment((*PREFIX, 'failed'), claim['token'])
+        self.assertIsNone(j.claim_next(PREFIX, acc['token'], ['failed']))
+        self.assertFalse(j.end(PREFIX, acc['token'])['released'])
+        other = self.open()
+        other.register(PREFIX, ['new'])
+        self.assertIsNone(other.accept(PREFIX, [item('new')])['token'])
+        self.assertFalse(j.abandon(PREFIX, acc['token'], ['failed']))
+        new = j.claim_next(PREFIX, acc['token'], ['failed'])
+        self.assertEqual(new['id'], 'new')
+        j.complete_comment((*PREFIX, 'new'), new['token'])
+        self.assertTrue(j.abandon(PREFIX, acc['token'], ['failed']))
+        other.close()
+        j.close()
+
+    def test_awaiting_verification_retrieval_and_safe_reconciliation(self):
+        j = self.open()
+        j.register(PREFIX, ['awaiting', 'bad', 'valid'])
+        j.accept(PREFIX, [dict(id='bad', verified=False), dict(id='valid', verified=True, createdAt=CUTOVER, body='original')])
+        self.assertEqual(j.awaiting_verification(PREFIX), ['awaiting'])
+        self.assertFalse(j.operator_resolve(PREFIX, 'comment', 'bad', 'quarantined', 'pending'))
+        lock = j.status(PREFIX)['lock']
+        claim = j.claim_next(PREFIX, lock)
+        self.assertEqual(claim['id'], 'valid')
+        self.assertTrue(j.operator_resolve(PREFIX, 'comment', 'valid', 'claimed', 'pending'))
+        j.accept(PREFIX, [dict(id='awaiting', verified=True, createdAt=CUTOVER, body='recovered')])
+        self.assertEqual(j.awaiting_verification(PREFIX), [])
         j.close()
 
     def test_two_processes_claim_only_once(self):
