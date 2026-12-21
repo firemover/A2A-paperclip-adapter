@@ -22,6 +22,7 @@
   "scripts": {
     "test": "node --test bridge.test.mjs a2a-adapter.test.mjs",
     "test:a2a": "node --test a2a-adapter.test.mjs",
+    "test:journal": "python3 -B -m unittest -v comment_journal_test",
     "test:continuum": "node --test bridge.test.mjs",
     "install:paperclip": "node bin/install.mjs install",
     "connect": "node bin/install.mjs connect",

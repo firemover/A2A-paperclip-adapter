@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createA2AAdapter, getConfigSchema, normalizeAdapterConfig, sessionCodec } from './a2a-adapter.mjs';
 import { createServerAdapter, type as exportedType } from './index.mjs';
 import { createMinimalA2AServer } from './examples/minimal-a2a-agent.mjs';
 
 const execFileAsync = promisify(execFile);
+const pythonAvailable = spawnSync('python3', ['--version']).status === 0;
 
 const require = createRequire(import.meta.url);
 const { parseStdoutLine } = require('./ui-parser.cjs');
@@ -150,7 +154,7 @@ function makeFixture({
     throw new Error(`Unexpected RPC method: ${rpc.method}`);
   };
 
-  const adapter = createA2AAdapter({ fetcher, delay: async () => {} });
+  const adapter = createA2AAdapter({ fetcher, delay: async () => {}, clock: config.commentJournalPath ? () => Date.parse('2100-01-01T00:00:00Z') : Date.now });
   const ctx = {
     runId: RUN_ID,
     agent: { id: AGENT_ID, companyId: COMPANY_ID, name: 'TestA2A' },
@@ -674,4 +678,164 @@ test('silent no-op awaits async onLog and stays silent for duplicate run and ter
   assert.equal(rDone.summary.trim(), '');
   assert.match(fDone.logs.map(l => l.chunk).join(''), /terminal status/);
   assert.equal(fDone.calls.filter(c => c.url === ENDPOINT).length, 0);
+});
+
+
+test('ambiguous recovery IDs are logged without dispatch or issue comment', async () => {
+  for (const context of [
+    { wakeReason: 'issue_disposition_repair', issueId: ISSUE_ID, commentId: 'old-id' },
+    { wakeReason: 'issue_continuation_needed', issueId: ISSUE_ID, wakeCommentIds: ['old-id'] },
+  ]) {
+    const f = makeFixture({ context });
+    const r = await f.adapter.execute(f.ctx);
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.summary.trim(), '');
+    assert.equal(f.calls.length, 0);
+    assert.match(f.logs.map(l => l.chunk).join(''), /possible coalesced comment requires investigation/);
+  }
+});
+
+test('missing explicit comment never falls back to unrelated last comment', async () => {
+  const f = makeFixture({
+    context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'missing' },
+    comments: [{ id: 'other', body: 'Unrelated request', authorAgentId: OTHER_AGENT_ID }],
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(r.summary.trim(), '');
+  assert.equal(f.calls.filter(c => c.method === 'POST').length, 0);
+  assert.match(f.logs.map(l => l.chunk).join(''), /No actionable comment body/);
+});
+
+
+test('durable wake handles assignment and all explicit coalesced comments in order once', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'journal.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const init = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op: 'init', path: config.commentJournalPath, cutover: config.commentCutover }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const comments = [
+    { id: 'later', issueId: ISSUE_ID, body: 'second message', createdAt: '2099-02-02T00:00:00Z', authorAgentId: OTHER_AGENT_ID },
+    { id: 'early', issueId: ISSUE_ID, body: 'first message', createdAt: '2099-02-01T00:00:00Z', authorAgentId: OTHER_AGENT_ID },
+    { id: 'mine', issueId: ISSUE_ID, body: 'my comment', createdAt: '2099-02-03T00:00:00Z', authorAgentId: AGENT_ID },
+  ];
+  const fixture = makeFixture({ config, comments, context: { wakeReason: 'issue_assigned', issueId: ISSUE_ID, commentId: 'later', wakeCommentIds: ['later', 'mine', 'early'] } });
+  const result = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(result.exitCode, 0, result.errorMessage);
+  let requests = fixture.calls.filter(c => c.body && c.url === ENDPOINT && JSON.parse(c.body).method === 'message/send').map(c => JSON.parse(c.body));
+  assert.equal(requests.length, 3);
+  assert.match(JSON.stringify(requests[1]), /first message/);
+  assert.match(JSON.stringify(requests[2]), /second message/);
+  assert.notEqual(requests[1].params.message.messageId, requests[2].params.message.messageId);
+  fixture.ctx.runId = 'different-run';
+  // Without a stable assignment event ID a replay and new assignment are ambiguous.
+  const second = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(second.exitCode, 1);
+  assert.match(second.errorMessage, /cannot establish whether this is a replay or new assignment/);
+  requests = fixture.calls.filter(c => c.body && c.url === ENDPOINT && JSON.parse(c.body).method === 'message/send');
+  assert.equal(requests.length, 3);
+});
+
+test('durable wake quarantines old, missing and unverified IDs without peer dispatch', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'journal.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const init = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op: 'init', path: config.commentJournalPath, cutover: config.commentCutover }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const comments = [
+    { id: 'old', body: 'old', createdAt: '2098-01-01T00:00:00Z' },
+    { id: 'undated', body: 'undated' },
+    { id: 'wrong', issueId: 'other', body: 'wrong', createdAt: '2099-02-01T00:00:00Z' },
+  ];
+  const fixture = makeFixture({ config, comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, wakeCommentIds: ['old', 'undated', 'wrong', 'absent'] } });
+  const result = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(result.exitCode, 1);
+  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 0);
+  assert.equal(fixture.logs.filter(c => c.chunk.includes('requires reconciliation')).length, 1);
+});
+
+test('durable ambiguous dispatch is never retried under another run', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'journal.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const init = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op: 'init', path: config.commentJournalPath, cutover: config.commentCutover }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const fixture = makeFixture({ config, comments: [{ id: 'c', body: 'hello', createdAt: '2099-02-01T00:00:00Z' }], context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'c' }, a2aHandler() { throw new Error('lost peer response'); } });
+  assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 1);
+  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 1);
+  fixture.ctx.runId = 'retry';
+  assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 1);
+  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 1);
+});
+
+
+test('durable assignment with quarantined comment sends neither assignment nor comment', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'journal.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const init = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op: 'init', path: config.commentJournalPath, cutover: config.commentCutover }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const fixture = makeFixture({ config, comments: [{ id: 'old', body: 'old', createdAt: '2098-01-01T00:00:00Z' }], context: { wakeReason: 'issue_assigned', issueId: ISSUE_ID, wakeCommentIds: ['old'] } });
+  assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 1);
+  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 0);
+});
+
+test('missing durable journal fails closed without peer dispatch or recreating it', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'missing.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const fixture = makeFixture({ config, comments: [{ id: 'c', body: 'hello', createdAt: '2099-02-01T00:00:00Z' }], context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'c' } });
+  assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 1);
+  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 0);
+  const { access } = await import('node:fs/promises');
+  await assert.rejects(access(config.commentJournalPath));
+});
+
+
+test('overlapping distinct comment batches serialize by issue and register blocked event', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'journal.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const init = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op: 'init', path: config.commentJournalPath, cutover: config.commentCutover }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const comments = [{ id: 'a', body: 'first', createdAt: '2099-02-01T00:00:00Z' }, { id: 'b', body: 'second', createdAt: '2099-02-02T00:00:00Z' }];
+  const one = makeFixture({ config, comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'a' }, a2aHandler: async rpc => { started(); await gate; return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'first done' }] } }); } });
+  const two = makeFixture({ config, comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'b' } });
+  const pending = one.adapter.execute(one.ctx);
+  await entered;
+  const blocked = await two.adapter.execute(two.ctx);
+  assert.equal(blocked.exitCode, 1);
+  assert.equal(two.calls.filter(c => c.event === 'dispatch').length, 0);
+  release();
+  assert.equal((await pending).exitCode, 1); // queued B requires explicit operator recovery
+  assert.equal((await two.adapter.execute(two.ctx)).exitCode, 1);
+  const args = { path: config.commentJournalPath, cutover: config.commentCutover, prefix: [COMPANY_ID, AGENT_ID, ISSUE_ID] };
+  const call = (op, extra = {}) => {
+    const r = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op, ...args, ...extra }), encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const status = call('status');
+  assert.deepEqual(status.comments.map(row => [row[0], row[1]]), [['b', 'pending']]);
+  assert.equal(call('operator_unlock', { expectedToken: status.lock }), true);
+  assert.equal((await two.adapter.execute(two.ctx)).exitCode, 0);
+  assert.equal(two.calls.filter(c => c.event === 'dispatch').length, 1);
+});
+
+test('durable wake handles a filtered recovery wake carrying coalesced comment IDs', { skip: !pythonAvailable }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-journal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = { commentJournalPath: join(dir, 'journal.db'), commentCutover: '2099-01-01T00:00:00Z', paperclipAccessMode: 'text_only' };
+  const init = spawnSync('python3', ['-B', 'comment_journal.py'], { input: JSON.stringify({ op: 'init', path: config.commentJournalPath, cutover: config.commentCutover }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const comments = [{ id: 'answer', issueId: ISSUE_ID, body: 'owner answer', createdAt: '2099-02-01T00:00:00Z', authorAgentId: OTHER_AGENT_ID }];
+  const fixture = makeFixture({ config, comments, context: { wakeReason: 'issue_continuation_needed', issueId: ISSUE_ID, wakeCommentIds: ['answer'] } });
+  const result = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(result.exitCode, 0, result.errorMessage);
+  const requests = fixture.calls.filter(c => c.body && c.url === ENDPOINT && JSON.parse(c.body).method === 'message/send');
+  assert.equal(requests.length, 1);
+  assert.match(JSON.stringify(requests[0]), /owner answer/);
 });
