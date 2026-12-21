@@ -1,4 +1,8 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import { isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
+import { processDurableComments } from './durable-comment-wakes.mjs';
+const durableChild = Symbol('durable-comment-child');
 const _q = new URL(import.meta.url).search;
 const {
   A2ABoundaryError,
@@ -291,6 +295,14 @@ export function getConfigSchema() {
         hint: 'Optional JSON object of additional non-secret HTTP headers sent to the A2A agent.',
       },
       {
+        key: 'commentJournalPath', label: 'Comment journal absolute path (opt-in)', type: 'text', group: 'Advanced',
+        hint: 'Single-host local SQLite file shared by every adapter process. Requires an explicit cutover timestamp and Python 3.'
+      },
+      {
+        key: 'commentCutover', label: 'Comment journal cutover (ISO 8601 with timezone)', type: 'text', group: 'Advanced',
+        hint: 'Immutable per journal. Coordinate the deployment before selecting this time; older or ambiguous events require reconciliation.'
+      },
+      {
         key: 'receiptTexts',
         label: 'Ignored Receipt Texts (one per line)',
         type: 'textarea',
@@ -373,6 +385,11 @@ export function normalizeAdapterConfig(rawConfig = {}) {
   const expectedCardName = readString(cfg.expectedCardName) || '';
   const instructions = typeof cfg.instructions === 'string' ? cfg.instructions.trim() : '';
   const neutralizeMentions = readBool(cfg.neutralizeMentions, true);
+  const commentJournalPath = readString(cfg.commentJournalPath) || '';
+  const commentCutover = readString(cfg.commentCutover) || '';
+  if ((commentJournalPath || commentCutover) && (!isAbsolute(commentJournalPath) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(commentCutover) || !Number.isFinite(Date.parse(commentCutover)))) {
+    throw new A2ABoundaryError('Comment journal requires an absolute path and an explicit ISO 8601 cutover with timezone', 'INVALID_CONFIG');
+  }
   const paperclipApiRaw = readString(cfg.paperclipApiUrl) ||
     readString(process.env.PAPERCLIP_API_URL) ||
     readString(process.env.CONTINUUM_PAPERCLIP_API_URL) ||
@@ -403,6 +420,8 @@ export function normalizeAdapterConfig(rawConfig = {}) {
     pollIntervalMs,
     instructions,
     neutralizeMentions,
+    commentJournalPath,
+    commentCutover,
     allowInsecureRemoteHttp,
     paperclipApiUrl,
     receiptTexts: parseListField(cfg.receiptTexts),
@@ -486,9 +505,10 @@ function buildCommentPrompt({ issue, comment, instructions, hasExistingContext }
 export function createA2AAdapter({
   fetcher = globalThis.fetch,
   delay = wait,
+  clock = Date.now,
   defaultConfig = {},
 } = {}) {
-  return {
+  const adapter = {
     type: ADAPTER_TYPE,
     label: ADAPTER_LABEL,
     supportsLocalAgentJwt: true,
@@ -668,11 +688,40 @@ export function createA2AAdapter({
         await log(`[a2a] ${reason}`);
         return makeResult(0, '');
       };
+      const explicitWakeIds = [ctx.context?.commentId, ctx.context?.wakeCommentId, ...(Array.isArray(ctx.context?.wakeCommentIds) ? ctx.context.wakeCommentIds : [])].filter(id => typeof id === 'string');
+      const hasExplicitCommentIds = explicitWakeIds.length > 0;
+      if (config.commentJournalPath && !ctx[durableChild] && (config.wakeMode !== 'assigned_only' || wakeReason === 'issue_assigned') && (config.wakeMode !== 'issues' || ISSUE_WAKE_REASONS.has(wakeReason) || (wakeReason === 'manual' && issueId) || hasExplicitCommentIds)) {
+        try {
+          // Assignment is an independent wake component and must not disappear
+          // when Paperclip coalesces comment IDs into it. A recovery or other
+          // unrelated primary reason may still carry coalesced comment IDs.
+          const wakeIds = explicitWakeIds;
+          const commentsResult = await processDurableComments({
+            ctx, config, issueId, wakeReason, fetcher, readBoundedJson, log, clock,
+            executeAssignment: wakeReason === 'issue_assigned'
+              ? () => adapter.execute({ ...ctx, [durableChild]: { assignment: true, wakeIds } })
+              : null,
+            executeOne: (commentId, sessionParams) => adapter.execute({
+              ...ctx,
+              [durableChild]: { commentId, wakeIds },
+              context: { ...ctx.context, wakeReason: 'issue_commented', commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] },
+              runtime: sessionParams ? { ...ctx.runtime, sessionParams } : ctx.runtime,
+            }),
+          });
+          if (commentsResult) return commentsResult;
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason })}`, 'stderr');
+          return makeResult(1, 'Comment wake processing failed', { errorMessage: reason });
+        }
+      }
       if (config.wakeMode === 'assigned_only' && wakeReason !== 'issue_assigned') {
         return await silentNoop(`No external work: wakeReason "${wakeReason}" ignored in assigned_only mode`);
       }
       if (config.wakeMode === 'issues' && !ISSUE_WAKE_REASONS.has(wakeReason) && !(wakeReason === 'manual' && issueId)) {
-        return await silentNoop(`No external work: wakeReason "${wakeReason}" ignored in issues mode`);
+        const carriesComment = wakeCommentId || (Array.isArray(ctx.context?.wakeCommentIds) && ctx.context.wakeCommentIds.some(id => readString(id)));
+        const detail = carriesComment ? '; comment identifiers present, possible coalesced comment requires investigation' : '';
+        return await silentNoop(`No external work: wakeReason "${wakeReason}" ignored in issues mode${detail}`);
       }
 
       let activeTaskId = null;
@@ -744,7 +793,9 @@ export function createA2AAdapter({
         let comments = [];
         let promptText = '';
         let briefText = '';
-        const runMarker = `<!-- a2a-run:${ctx.runId} -->`;
+        const childCommentId = ctx[durableChild]?.commentId;
+        const commentMarker = childCommentId ? `:comment:${createHash('sha256').update(childCommentId).digest('hex')}` : '';
+        const runMarker = `<!-- a2a-run:${ctx.runId}${commentMarker} -->`;
         const existingContextId = resolveSessionContextId(ctx.runtime, config, issueId);
 
         if (issueId) {
@@ -769,7 +820,7 @@ export function createA2AAdapter({
 
           if (COMMENT_WAKE_REASONS.has(wakeReason)) {
             const triggerComment = wakeCommentId
-              ? comments.find(c => c?.id === wakeCommentId) || comments.at(-1)
+              ? comments.find(c => c?.id === wakeCommentId)
               : comments.at(-1);
 
             if (!triggerComment || !readString(triggerComment.body)) {
@@ -790,16 +841,17 @@ export function createA2AAdapter({
             if (['done', 'cancelled'].includes(issue.status)) {
               return await silentNoop(`Issue is already in terminal status "${issue.status}"`);
             }
-            if (issue.assigneeAgentId === ctx.agent?.id && ['todo', 'in_progress'].includes(issue.status)) {
-              try {
-                await paperclipRequest(`/issues/${issueId}/checkout`, {
-                  agentId: ctx.agent.id,
-                  expectedStatuses: ['todo', 'in_progress'],
-                });
-              } catch (err) {
-                await log(`[a2a] Checkout notice: ${err instanceof Error ? err.message : String(err)}`);
-              }
+            // An assignment wake can be stale by the time it is consumed. Never
+            // send it to the peer unless the current owner is this agent and
+            // Paperclip authoritatively accepts checkout for this run.
+            const currentIssue = await paperclipRequest(`/issues/${issueId}`);
+            if (!ctx.agent?.id || currentIssue?.id !== issueId || currentIssue.assigneeAgentId !== ctx.agent.id || !['todo', 'in_progress'].includes(currentIssue.status)) {
+              throw new A2ABoundaryError('Assignment owner or status changed before checkout', 'STALE_ASSIGNMENT');
             }
+            await paperclipRequest(`/issues/${issueId}/checkout`, {
+              agentId: ctx.agent.id,
+              expectedStatuses: ['todo', 'in_progress'],
+            });
             briefText = (typeof issue.description === 'string' ? issue.description.trim() : '') || (issue.title || '').trim();
             if (!briefText) {
               throw new A2ABoundaryError('Issue has neither description nor title to send to A2A agent', 'EMPTY_BRIEF');
@@ -826,10 +878,10 @@ export function createA2AAdapter({
                 companyId: ctx.agent?.companyId || issue?.companyId,
                 agentId: ctx.agent?.id,
                 issue,
-                comments,
+                comments: ctx[durableChild]?.wakeIds ? comments.filter(c => !ctx[durableChild].wakeIds.includes(c?.id) || c?.id === childCommentId) : comments,
                 includeCompanyContext: config.includeCompanyContext,
               })
-            : { issue, comments, documents: [], workProducts: [], team: [], projects: [], goals: [], assignedIssues: [] };
+            : { issue, comments: ctx[durableChild]?.wakeIds ? comments.filter(c => !ctx[durableChild].wakeIds.includes(c?.id) || c?.id === childCommentId) : comments, documents: [], workProducts: [], team: [], projects: [], goals: [], assignedIssues: [] };
 
         const contextBlock = formatContextBlock({
           config,
@@ -866,7 +918,7 @@ export function createA2AAdapter({
 
         const requestMessage = {
           role: 'user',
-          messageId: ctx.runId || `msg-${Date.now()}`,
+          messageId: childCommentId ? createHash('sha256').update(`${ctx.runId || 'run'}\0${childCommentId}`).digest('hex') : ctx.runId || `msg-${Date.now()}`,
           ...(existingContextId ? { contextId: existingContextId } : {}),
           parts: [{ kind: 'text', text: fullPromptText }],
           metadata: { paperclip: paperclipMetadata },
@@ -1066,4 +1118,5 @@ export function createA2AAdapter({
       }
     },
   };
+  return adapter;
 }

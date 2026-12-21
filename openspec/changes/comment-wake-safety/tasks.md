@@ -1,0 +1,11 @@
+## Implementation and verification
+- [x] Preserve legacy diagnostic behavior when durable processing is disabled.
+- [x] Add an opt-in SQLite journal, immutable future-initialized cutover and fail-closed missing-file handling.
+- [x] Register a batch transactionally, serialize issue processing, retain unknown outcomes and quarantined events.
+- [x] Cover journal claim races, interrupted batch, migration rejection and adapter assignment/coalescing/self-comment cases with local tests.
+- [x] Add a local test for two overlapping adapter executions against one journal.
+- [ ] Define and test operator reconciliation, including release of retained locks and pending IDs, with separate evidence for already performed external actions.
+- [ ] Preserve and verify A2A session continuity after a partial-success batch and later error.
+- [ ] Verify on the installed Paperclip consumer and the actual deployment environment; no production test or rollout has been performed.
+- [ ] Exercise package/install paths, absent Python, abrupt process kill and multi-process overlapping adapter execution; current tests use local mocks and a subprocess-level journal race.
+- [ ] Verify coordinated old-worker drain, same-journal custody and cutover operation before enablement; restore/backup policy remains an operational requirement.
