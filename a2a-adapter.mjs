@@ -1,9 +1,9 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
-import { processDurableComments } from './durable-comment-wakes.mjs';
 const durableChild = Symbol('durable-comment-child');
 const _q = new URL(import.meta.url).search;
+const { processDurableComments, probeCommentJournal } = await import(`./durable-comment-wakes.mjs${_q}`);
 const {
   A2ABoundaryError,
   buildAuthHeaders,
@@ -315,6 +315,20 @@ export function getConfigSchema() {
         type: 'textarea',
         group: 'Advanced',
         hint: 'Response prefixes rejected as non-answers.',
+      },
+      {
+        key: 'commentJournalPath',
+        label: 'Durable Comment Journal Path (optional)',
+        type: 'text',
+        group: 'Advanced',
+        hint: 'Absolute path to a shared pre-initialized SQLite journal for durable coalesced comment wakes (requires Python 3 and commentCutover).',
+      },
+      {
+        key: 'commentCutover',
+        label: 'Durable Comment Journal Cutover (ISO 8601)',
+        type: 'text',
+        group: 'Advanced',
+        hint: 'Explicit ISO 8601 timestamp with timezone matching the initialized journal cutover (e.g. 2026-12-22T00:00:00Z).',
       },
     ],
   };
@@ -641,6 +655,27 @@ export function createA2AAdapter({
         });
       }
 
+      if (config.commentJournalPath) {
+        try {
+          const probe = await probeCommentJournal({
+            path: config.commentJournalPath,
+            cutover: config.commentCutover,
+          });
+          checks.push({
+            code: 'a2a-comment-journal',
+            level: 'info',
+            message: `Durable comment journal verified at ${config.commentJournalPath} (open issues: ${probe.openCount}).`,
+          });
+        } catch (err) {
+          checks.push({
+            code: 'a2a-comment-journal',
+            level: 'error',
+            message: err instanceof Error ? err.message : 'Durable comment journal check failed',
+            hint: 'Initialize the SQLite journal with "node bin/install.mjs init-journal --path <abs-path> --cutover <iso8601>" and ensure python3 is installed.',
+          });
+        }
+      }
+
       const status = checks.some(c => c.level === 'error')
         ? 'fail'
         : checks.some(c => c.level === 'warn')
@@ -836,20 +871,40 @@ export function createA2AAdapter({
             const verifiedSnapshot = ctx.context?.verifiedComment && ctx.context.verifiedComment.id === wakeCommentId
               ? ctx.context.verifiedComment
               : null;
-            const triggerComment = verifiedSnapshot || (wakeCommentId
-              ? comments.find(c => c?.id === wakeCommentId)
-              : comments.at(-1));
 
-            if (!triggerComment || !readString(triggerComment.body)) {
+            let triggerComments = [];
+            if (verifiedSnapshot) {
+              triggerComments = [verifiedSnapshot];
+            } else {
+              const batchedIds = Array.isArray(ctx.context?.wakeCommentIds) ? ctx.context.wakeCommentIds : [];
+              const explicitIds = [...new Set([ctx.context?.commentId, ctx.context?.wakeCommentId, ...batchedIds].map(readString).filter(Boolean))];
+              if (explicitIds.length > 0) {
+                triggerComments = explicitIds.map(id => comments.find(c => c?.id === id)).filter(Boolean);
+                if (triggerComments.length && triggerComments.length !== explicitIds.length) {
+                  throw new A2ABoundaryError('Some explicitly requested comments were not returned by Paperclip', 'COMMENT_MISMATCH');
+                }
+              } else if (comments.length > 0) {
+                triggerComments = [comments.at(-1)];
+              }
+            }
+
+            const actionable = triggerComments.filter(
+              c => c && readString(c.body) && !(ctx.agent?.id && c.authorAgentId === ctx.agent.id),
+            );
+            if (actionable.length === 0) {
+              if (triggerComments.some(c => ctx.agent?.id && c?.authorAgentId === ctx.agent.id)) {
+                return await silentNoop('Skipped self-authored comment to prevent reply loop');
+              }
               return await silentNoop('No actionable comment body found for comment wake');
             }
-            if (ctx.agent?.id && triggerComment.authorAgentId === ctx.agent.id) {
-              return await silentNoop('Skipped self-authored comment to prevent reply loop');
-            }
-            briefText = triggerComment.body.trim();
+
+            const combinedBody = actionable.length === 1
+              ? actionable[0].body.trim()
+              : actionable.map((c, idx) => `[Comment ${idx + 1}/${actionable.length}]\n${c.body.trim()}`).join('\n\n');
+            briefText = combinedBody;
             promptText = buildCommentPrompt({
               issue,
-              comment: triggerComment,
+              comment: { body: combinedBody },
               instructions: '',
               hasExistingContext: Boolean(existingContextId),
             });
@@ -858,19 +913,30 @@ export function createA2AAdapter({
             if (['done', 'cancelled'].includes(issue.status)) {
               return await silentNoop(`Issue is already in terminal status "${issue.status}"`);
             }
-            // An assignment wake can be stale by the time it is consumed. Never
-            // send it to the peer unless the current owner is this agent and
-            // Paperclip authoritatively accepts checkout for this run.
-            const currentIssue = await paperclipRequest(`/issues/${issueId}`);
-            if (currentIssue?.id !== issueId || currentIssue.assigneeAgentId !== ctx.agent.id || !['todo', 'in_progress'].includes(currentIssue.status)) {
-              // A repeated assignment wake for an issue that is already waiting
-              // for review (or assigned elsewhere) has nothing to deliver.
-              return await silentNoop(`Assignment wake is stale: issue status "${currentIssue?.status}" or assignee changed before checkout`);
+            if (wakeReason === 'issue_assigned') {
+              // An assignment wake can be stale by the time it is consumed. Never
+              // send it to the peer unless the current owner is this agent and
+              // Paperclip authoritatively accepts checkout for this run.
+              const currentIssue = await paperclipRequest(`/issues/${issueId}`);
+              if (currentIssue?.id !== issueId || currentIssue.assigneeAgentId !== ctx.agent.id || !['todo', 'in_progress'].includes(currentIssue.status)) {
+                // A repeated assignment wake for an issue that is already waiting
+                // for review (or assigned elsewhere) has nothing to deliver.
+                return await silentNoop(`Assignment wake is stale: issue status "${currentIssue?.status}" or assignee changed before checkout`);
+              }
+              await paperclipRequest(`/issues/${issueId}/checkout`, {
+                agentId: ctx.agent.id,
+                expectedStatuses: ['todo', 'in_progress'],
+              });
+            } else if (issue.assigneeAgentId === ctx.agent?.id && ['todo', 'in_progress'].includes(issue.status)) {
+              try {
+                await paperclipRequest(`/issues/${issueId}/checkout`, {
+                  agentId: ctx.agent.id,
+                  expectedStatuses: ['todo', 'in_progress'],
+                });
+              } catch (err) {
+                await log(`[a2a] Checkout notice: ${err instanceof Error ? err.message : String(err)}`);
+              }
             }
-            await paperclipRequest(`/issues/${issueId}/checkout`, {
-              agentId: ctx.agent.id,
-              expectedStatuses: ['todo', 'in_progress'],
-            });
             briefText = (typeof issue.description === 'string' ? issue.description.trim() : '') || (issue.title || '').trim();
             if (!briefText) {
               throw new A2ABoundaryError('Issue has neither description nor title to send to A2A agent', 'EMPTY_BRIEF');
