@@ -705,6 +705,7 @@ export function createA2AAdapter({
             executeAssignment: (hooks = {}) => adapter.execute({
               ...ctx,
               ...dispatchHook(hooks.onDispatch),
+              runtime: hooks.sessionParams ? { ...ctx.runtime, sessionParams: hooks.sessionParams } : ctx.runtime,
               context: { ...ctx.context, wakeReason: 'issue_assigned' },
               [durableChild]: { assignment: true, wakeIds },
             }),
