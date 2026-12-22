@@ -72,7 +72,9 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   const prefix = [ctx.agent.companyId, ctx.agent.id, issueId];
   const args = { path: config.commentJournalPath, cutover: config.commentCutover };
   const defaultLeaseSec = Math.max(DEFAULT_LEASE_SEC, (Number.isFinite(config.timeoutSec) ? config.timeoutSec : 0) + 60);
-  const leaseSec = Number.isInteger(config.commentLeaseSec) && config.commentLeaseSec > 0 ? config.commentLeaseSec : defaultLeaseSec;
+  const configuredLeaseSec = Number.isInteger(config.commentLeaseSec) && config.commentLeaseSec > 0 ? config.commentLeaseSec : 0;
+  // A configured lease can never drop below the wake's own timeout plus a margin, or the lock expires mid-flight.
+  const leaseSec = Math.max(defaultLeaseSec, configuredLeaseSec);
   const maxAttempts = Number.isInteger(config.commentMaxAttempts) && config.commentMaxAttempts > 0 ? config.commentMaxAttempts : DEFAULT_MAX_ATTEMPTS;
   const lockWaitSteps = Number.isInteger(config.commentLockWaitSteps) && config.commentLockWaitSteps >= 0 ? config.commentLockWaitSteps : DEFAULT_LOCK_WAIT_STEPS;
   const lockPollMs = Number.isInteger(config.commentLockPollMs) && config.commentLockPollMs > 0 ? config.commentLockPollMs : DEFAULT_LOCK_POLL_MS;
