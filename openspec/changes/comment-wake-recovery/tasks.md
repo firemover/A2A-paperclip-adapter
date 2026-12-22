@@ -1,0 +1,12 @@
+## Recovery implementation and verification
+- [x] Define a dedicated, authenticated recovery wake that never generates an assignment.
+- [x] Implement a persistent supervised coordinator with bounded backoff and explicit journal/identity binding (recovery-worker.mjs; not yet installed).
+- [x] Make lock and lease transitions atomic, preserve ambiguous claims, and close lost-registration races.
+- [x] Treat every possibly completed external effect, including checkout, as uncertain before automatic release/retry.
+- [ ] Preserve data during a tested migration from a copy of the actual live schema; prevent mixed-worker unsafe takeover.
+- [ ] Test restart, multiple workers, stale leases, race boundaries, failed wakes and unknown outcomes on isolated state.
+- [ ] Verify fresh run authorization and recovery context on the installed Paperclip build in an isolated consumer.
+- [x] Run complete Node and Python test suites and OpenSpec strict validation (isolated copy, 22.12.2026: Node 129/129, Python 22/22, OpenSpec --all --strict 8/8).
+- [ ] Independently review and install the exact validated candidate with safe backup and service lifecycle.
+- [ ] Verify live assignment, comment wake, delayed-event recovery and coordinator restart on new test issue(s).
+- [ ] Push the exact verified commit to the private repository; do not touch CON-12 or existing issues.

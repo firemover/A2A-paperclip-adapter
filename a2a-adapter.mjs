@@ -725,7 +725,11 @@ export function createA2AAdapter({
       };
       const explicitWakeIds = [ctx.context?.commentId, ctx.context?.wakeCommentId, ...(Array.isArray(ctx.context?.wakeCommentIds) ? ctx.context.wakeCommentIds : [])].filter(id => typeof id === 'string');
       const hasExplicitCommentIds = explicitWakeIds.length > 0;
-      if (config.commentJournalPath && !ctx[durableChild] && (config.wakeMode !== 'assigned_only' || wakeReason === 'issue_assigned') && (config.wakeMode !== 'issues' || ISSUE_WAKE_REASONS.has(wakeReason) || (wakeReason === 'manual' && issueId) || hasExplicitCommentIds)) {
+      const recoveryWake = wakeReason === 'a2a_journal_recovery';
+      if (recoveryWake && !ctx[durableChild] && (!config.commentJournalPath || !issueId || hasExplicitCommentIds)) {
+        return makeResult(1, 'Invalid recovery wake', { errorMessage: 'Recovery requires a journal and issue binding, without comment IDs' });
+      }
+      if (config.commentJournalPath && !ctx[durableChild] && (recoveryWake || ((config.wakeMode !== 'assigned_only' || wakeReason === 'issue_assigned') && (config.wakeMode !== 'issues' || ISSUE_WAKE_REASONS.has(wakeReason) || (wakeReason === 'manual' && issueId) || hasExplicitCommentIds)))) {
         try {
           // Assignment is an independent wake component and must not disappear
           // when Paperclip coalesces comment IDs into it. A recovery or other
@@ -753,6 +757,7 @@ export function createA2AAdapter({
             }),
           });
           if (commentsResult) return commentsResult;
+          if (recoveryWake) return makeResult(1, 'Recovery wake did not enter journal processing');
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err);
           await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason })}`, 'stderr');
@@ -923,12 +928,16 @@ export function createA2AAdapter({
                 // for review (or assigned elsewhere) has nothing to deliver.
                 return await silentNoop(`Assignment wake is stale: issue status "${currentIssue?.status}" or assignee changed before checkout`);
               }
+              // Checkout changes remote state. From this point a lost response
+              // is ambiguous even if A2A dispatch has not begun.
+              ctx.onDispatch?.();
               await paperclipRequest(`/issues/${issueId}/checkout`, {
                 agentId: ctx.agent.id,
                 expectedStatuses: ['todo', 'in_progress'],
               });
             } else if (issue.assigneeAgentId === ctx.agent?.id && ['todo', 'in_progress'].includes(issue.status)) {
               try {
+                ctx.onDispatch?.();
                 await paperclipRequest(`/issues/${issueId}/checkout`, {
                   agentId: ctx.agent.id,
                   expectedStatuses: ['todo', 'in_progress'],
