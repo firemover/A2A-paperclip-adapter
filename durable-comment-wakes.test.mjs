@@ -148,3 +148,144 @@ test('posted reply with later failure chains its session to subsequent events an
     assert.deepEqual(result.sessionParams, { sessionId: 's2' });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+
+test('duplicate wake is not acknowledged while a claimed request may fail before dispatch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const h = harness(join(dir, 'journal.db'));
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover });
+    h.args.ctx.context.commentId = 'first';
+    let entered, resume;
+    const claimed = new Promise(resolve => { entered = resolve; });
+    const barrier = new Promise(resolve => { resume = resolve; });
+    h.args.executeOne = async () => { entered(); await barrier; return { exitCode: 1, errorMessage: 'pre-dispatch failure' }; };
+    const first = processDurableComments(h.args);
+    await claimed;
+    const duplicate = await processDurableComments(h.args);
+    assert.equal(duplicate.exitCode, 1);
+    assert.match(duplicate.errorMessage, /inspect the journal/i);
+    resume();
+    assert.equal((await first).exitCode, 1);
+    h.args.executeOne = async () => ({ exitCode: 0 });
+    assert.equal((await processDurableComments(h.args)).exitCode, 0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('issue session survives a completed event and overrides stale host session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const h = harness(join(dir, 'journal.db'));
+    h.args.config.sessionStrategy = 'issue';
+    h.args.ctx.runtime = { sessionParams: { sessionId: 'stale' } };
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover }, { id: 'second', body: 'two', createdAt: cutover });
+    h.args.ctx.context.commentId = 'first';
+    h.args.executeOne = async () => ({ exitCode: 0, sessionParams: { sessionId: 'new' } });
+    await processDurableComments(h.args);
+    let received;
+    h.args.ctx.context.commentId = 'second';
+    h.args.executeOne = async (_id, _comment, session) => { received = session; return { exitCode: 0 }; };
+    const result = await processDurableComments(h.args);
+    assert.deepEqual(received, { sessionId: 'new' });
+    assert.deepEqual(result.sessionParams, { sessionId: 'new' });
+    h.args.ctx.context.commentId = 'first';
+    const replay = await processDurableComments(h.args);
+    assert.deepEqual(replay.sessionParams, { sessionId: 'new' });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('duplicate assignment is not acknowledged while an earlier attempt is claimed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const h = harness(join(dir, 'journal.db'));
+    h.args.wakeReason = 'issue_assigned';
+    h.args.isAssignmentWake = true;
+    let entered, resume;
+    const claimed = new Promise(resolve => { entered = resolve; });
+    const barrier = new Promise(resolve => { resume = resolve; });
+    h.args.executeAssignment = async () => { entered(); await barrier; return { exitCode: 1, errorMessage: 'pre-dispatch failure' }; };
+    const first = processDurableComments(h.args);
+    await claimed;
+    const duplicate = await processDurableComments(h.args);
+    assert.equal(duplicate.exitCode, 1);
+    resume();
+    assert.equal((await first).exitCode, 1);
+    h.args.executeAssignment = async () => ({ exitCode: 0 });
+    assert.equal((await processDurableComments(h.args)).exitCode, 0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('new wake behind an orphaned lock reports failure rather than silent success', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    const prefix = ['company', 'agent', 'issue'];
+    function op(input) {
+      const p = spawnSync('python3', ['-B', fileURLToPath(new URL('./comment_journal.py', import.meta.url))], { input: JSON.stringify({ path, cutover, ...input }), encoding: 'utf8' });
+      assert.equal(p.status, 0, p.stderr); return JSON.parse(p.stdout);
+    }
+    op({ op: 'register', prefix, ids: ['first'] });
+    const lock = op({ op: 'accept', prefix, items: [{ id: 'first', verified: true, createdAt: cutover, body: 'first' }] }).token;
+    const claim = op({ op: 'claim_next', prefix, token: lock });
+    assert.equal(op({ op: 'complete_comment', key: [...prefix, 'first'], token: claim.token, session: { contextId: 's1' } }), true);
+    // Holder dies here before releasing lock.
+    h.comments.push({ id: 'second', body: 'two', createdAt: cutover });
+    h.args.ctx.context.commentId = 'second';
+    let sent = 0;
+    h.args.executeOne = async () => { sent++; return { exitCode: 0 }; };
+    assert.equal((await processDurableComments(h.args)).exitCode, 1);
+    assert.equal(sent, 0);
+    assert.equal(op({ op: 'operator_unlock', prefix, expectedToken: lock }), true);
+    assert.equal((await processDurableComments(h.args)).exitCode, 0);
+    assert.equal(sent, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('checkpoint from a different peer endpoint is not reused or returned', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const h = harness(join(dir, 'journal.db'));
+    h.args.config.sessionStrategy = 'issue';
+    h.args.config.endpoint = 'https://old.example/a2a';
+    h.comments.push({ id: 'a', body: 'one', createdAt: cutover }, { id: 'b', body: 'two', createdAt: cutover });
+    h.args.ctx.context.commentId = 'a';
+    h.args.executeOne = async () => ({ exitCode: 0, sessionParams: { contextId: 'old', issueId: 'issue', endpoint: 'https://old.example/a2a' } });
+    await processDurableComments(h.args);
+    h.args.config.endpoint = 'https://new.example/a2a';
+    h.args.ctx.context.commentId = 'b';
+    let received;
+    h.args.executeOne = async (_id, _comment, session) => { received = session; return { exitCode: 0 }; };
+    const result = await processDurableComments(h.args);
+    assert.equal(received, null);
+    assert.equal(result.sessionParams, undefined);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('posted assignment with status failure checkpoints session and drains next comment', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const h = harness(join(dir, 'journal.db'));
+    h.args.config.sessionStrategy = 'issue';
+    h.args.isAssignmentWake = true;
+    h.args.wakeReason = 'issue_assigned';
+    h.args.ctx.context.commentId = 'c';
+    h.comments.push({ id: 'c', body: 'next', createdAt: cutover });
+    h.args.executeAssignment = async ({ onDispatch }) => { onDispatch(); return { exitCode: 1, errorMessage: 'status failed', resultJson: { commentId: 'reply' }, sessionParams: { contextId: 'assignment' } }; };
+    let received;
+    h.args.executeOne = async (_id, _comment, session) => { received = session; return { exitCode: 0 }; };
+    const result = await processDurableComments(h.args);
+    assert.equal(result.exitCode, 1);
+    assert.match(result.errorMessage, /status failed/);
+    assert.deepEqual(received, { contextId: 'assignment' });
+    assert.deepEqual(result.sessionParams, { contextId: 'assignment' });
+    h.args.isAssignmentWake = false;
+    const replay = await processDurableComments(h.args);
+    assert.equal(replay.exitCode, 0);
+    assert.deepEqual(replay.sessionParams, { contextId: 'assignment' });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

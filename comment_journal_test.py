@@ -22,6 +22,13 @@ def race(path, gate, output, token):
     journal.close()
 
 
+def finish_then_crash(path, token):
+    journal = CommentJournal(path, CUTOVER)
+    if not journal.complete_comment(KEY, token, {'contextId': 'checkpoint'}):
+        os._exit(2)
+    os._exit(0)
+
+
 class JournalTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -47,6 +54,49 @@ class JournalTest(unittest.TestCase):
         self.assertFalse(j.complete_comment(KEY, claimed['token']))
         self.assertIsNone(j.claim_next(PREFIX, accepted['token']))
         self.assertTrue(j.end(PREFIX, accepted['token'])['released'])
+        j.close()
+
+    def test_checkpoint_and_completion_are_atomic(self):
+        j = self.open()
+        j.register(PREFIX, ['comment'])
+        lock = j.accept(PREFIX, [ITEM])['token']
+        claim = j.claim_next(PREFIX, lock)
+        with self.assertRaises((ValueError, TypeError)):
+            j.complete_comment(KEY, claim['token'], {'bad': float('nan')})
+        self.assertEqual(j.status(PREFIX)['comments'][0][1], 'claimed')
+        self.assertIsNone(j.load_session(PREFIX, lock))
+        self.assertFalse(j.complete_comment(KEY, 'wrong', {'contextId': 'wrong'}))
+        self.assertIsNone(j.load_session(PREFIX, lock))
+        self.assertTrue(j.complete_comment(KEY, claim['token'], {'contextId': 'new'}))
+        j.close()
+        j = self.open()
+        self.assertEqual(j.load_session(PREFIX, lock), {'contextId': 'new'})
+        with self.assertRaises(ValueError):
+            j.operator_clear_session(PREFIX)
+        self.assertTrue(j.end(PREFIX, lock)['released'])
+        self.assertTrue(j.operator_clear_session(PREFIX))
+        new_lock = j.accept(PREFIX, [])['token']
+        self.assertIsNone(j.load_session(PREFIX, new_lock))
+        self.assertTrue(j.end(PREFIX, new_lock)['released'])
+        j.close()
+
+    def test_checkpoint_survives_abrupt_exit_after_completion(self):
+        j = self.open()
+        j.register(PREFIX, ['comment'])
+        lock = j.accept(PREFIX, [ITEM])['token']
+        claim = j.claim_next(PREFIX, lock)
+        j.close()
+        proc = multiprocessing.Process(target=finish_then_crash, args=(self.path, claim['token']))
+        proc.start()
+        proc.join(10)
+        self.assertEqual(proc.exitcode, 0)
+        j = self.open()
+        self.assertEqual(j.load_session(PREFIX, lock), {'contextId': 'checkpoint'})
+        self.assertEqual(j.status(PREFIX)['comments'], [])
+        self.assertTrue(j.operator_unlock(PREFIX, lock))
+        next_lock = j.accept(PREFIX, [])['token']
+        self.assertEqual(j.load_session(PREFIX, next_lock), {'contextId': 'checkpoint'})
+        self.assertTrue(j.end(PREFIX, next_lock)['released'])
         j.close()
 
     def test_quarantine_is_sticky_and_does_not_block(self):

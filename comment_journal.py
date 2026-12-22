@@ -8,6 +8,7 @@ events are drained by whichever worker holds the issue lock.
 """
 from datetime import datetime, timezone
 import os
+import json
 from pathlib import Path
 import sqlite3
 import uuid
@@ -64,6 +65,7 @@ class CommentJournal:
             self.db.execute("CREATE TABLE IF NOT EXISTS comments (company TEXT NOT NULL, agent TEXT NOT NULL, issue TEXT NOT NULL, comment TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','claimed','completed','quarantined')), token TEXT, reason TEXT, created_at TEXT, body TEXT, author TEXT, PRIMARY KEY(company,agent,issue,comment))")
             self.db.execute("CREATE TABLE IF NOT EXISTS assignments (company TEXT NOT NULL, agent TEXT NOT NULL, issue TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','claimed')), token TEXT, PRIMARY KEY(company,agent,issue))")
             self.db.execute('CREATE TABLE IF NOT EXISTS issue_locks (company TEXT NOT NULL, agent TEXT NOT NULL, issue TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(company,agent,issue))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS issue_sessions (company TEXT NOT NULL, agent TEXT NOT NULL, issue TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY(company,agent,issue))')
             existing = self.db.execute("SELECT value FROM metadata WHERE key='cutover'").fetchone()
             if existing is None and initialize:
                 self.db.execute("INSERT INTO metadata VALUES ('cutover', ?)", (self.cutover_text,))
@@ -193,12 +195,45 @@ class CommentJournal:
 
     # -- completion, release and lock management -------------------------
 
-    def complete_comment(self, key, token):
+    def _checkpoint(self, prefix, session):
+        if session is not None:
+            encoded = json.dumps(session, separators=(',', ':'), allow_nan=False)
+            self.db.execute('INSERT INTO issue_sessions VALUES (?,?,?,?) ON CONFLICT(company,agent,issue) DO UPDATE SET session=excluded.session', (*prefix, encoded))
+
+    def load_session(self, prefix, token):
+        prefix = _prefix(prefix)
+        self._require_lock(prefix, token)
+        row = self.db.execute('SELECT session FROM issue_sessions WHERE company=? AND agent=? AND issue=?', prefix).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def operator_clear_session(self, prefix):
+        """Clear a checkpoint only while no worker holds this issue's lock."""
+        prefix = _prefix(prefix)
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if self.db.execute('SELECT 1 FROM issue_locks WHERE company=? AND agent=? AND issue=?', prefix).fetchone():
+                raise ValueError('issue lock is held; quiesce and reconcile before clearing session')
+            cur = self.db.execute('DELETE FROM issue_sessions WHERE company=? AND agent=? AND issue=?', prefix)
+            self.db.execute('COMMIT')
+            return cur.rowcount == 1
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+
+    def complete_comment(self, key, token, session=None):
         key = _key(key)
         if not isinstance(token, str) or not token:
             raise ValueError('claim token required')
-        cur = self.db.execute("UPDATE comments SET state='completed', token=NULL WHERE company=? AND agent=? AND issue=? AND comment=? AND state='claimed' AND token=?", (*key, token))
-        return cur.rowcount == 1
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            cur = self.db.execute("UPDATE comments SET state='completed', token=NULL WHERE company=? AND agent=? AND issue=? AND comment=? AND state='claimed' AND token=?", (*key, token))
+            if cur.rowcount == 1:
+                self._checkpoint(key[:3], session)
+            self.db.execute('COMMIT')
+            return cur.rowcount == 1
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
 
     def release_comment(self, key, token):
         key = _key(key)
@@ -207,10 +242,18 @@ class CommentJournal:
         cur = self.db.execute("UPDATE comments SET state='pending', token=NULL WHERE company=? AND agent=? AND issue=? AND comment=? AND state='claimed' AND token=?", (*key, token))
         return cur.rowcount == 1
 
-    def complete_assignment(self, prefix, token):
+    def complete_assignment(self, prefix, token, session=None):
         prefix = _prefix(prefix)
-        cur = self.db.execute("DELETE FROM assignments WHERE company=? AND agent=? AND issue=? AND state='claimed' AND token=?", (*prefix, token))
-        return cur.rowcount == 1
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            cur = self.db.execute("DELETE FROM assignments WHERE company=? AND agent=? AND issue=? AND state='claimed' AND token=?", (*prefix, token))
+            if cur.rowcount == 1:
+                self._checkpoint(prefix, session)
+            self.db.execute('COMMIT')
+            return cur.rowcount == 1
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
 
     def release_assignment(self, prefix, token):
         prefix = _prefix(prefix)
@@ -329,12 +372,14 @@ def _main():
             value = journal.accept(data['prefix'], data['items'])
         elif data['op'] == 'claim_next':
             value = journal.claim_next(data['prefix'], data['token'], data.get('exclude') or [], bool(data.get('excludeAssignment')))
+        elif data['op'] == 'load_session':
+            value = journal.load_session(data['prefix'], data['token'])
         elif data['op'] == 'complete_comment':
-            value = journal.complete_comment(data['key'], data['token'])
+            value = journal.complete_comment(data['key'], data['token'], data.get('session'))
         elif data['op'] == 'release_comment':
             value = journal.release_comment(data['key'], data['token'])
         elif data['op'] == 'complete_assignment':
-            value = journal.complete_assignment(data['prefix'], data['token'])
+            value = journal.complete_assignment(data['prefix'], data['token'], data.get('session'))
         elif data['op'] == 'release_assignment':
             value = journal.release_assignment(data['prefix'], data['token'])
         elif data['op'] == 'end':
@@ -349,6 +394,8 @@ def _main():
             value = journal.operator_resolve(data['prefix'], data['kind'], data.get('eventId'), data['expectedState'], data['newState'])
         elif data['op'] == 'operator_unlock':
             value = journal.operator_unlock(data['prefix'], data['expectedToken'])
+        elif data['op'] == 'operator_clear_session':
+            value = journal.operator_clear_session(data['prefix'])
         else:
             raise ValueError('unknown journal operation')
         json.dump(value, sys.stdout)

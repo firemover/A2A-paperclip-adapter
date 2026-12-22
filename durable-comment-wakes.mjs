@@ -4,6 +4,7 @@
 // response never arrived.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { canonicalCompareUrl } from './a2a-client.mjs';
 
 const journalScript = fileURLToPath(new URL('./comment_journal.py', import.meta.url));
 
@@ -81,17 +82,26 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     await log(`[a2a] Comment ${id} requires reconciliation: ${state}${reason ? ` (${reason})` : ''}`);
   }
   if (!accepted.token) {
-    if (accepted.claimed > 0) {
-      await log('[a2a] Comment wake recorded as pending; the issue lock is held with a claimed event that may need reconciliation');
-    } else {
-      await log('[a2a] Comment wake recorded as pending; another worker currently holds the issue lock');
-    }
-    return { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
+    await log('[a2a] Wake recorded but issue lock is held; delivery is not assured and may need reconciliation');
+    return { exitCode: 1, signal: null, timedOut: false, summary: 'Wake needs attention', errorMessage: 'Issue lock is held; this wake is recorded but delivery is not assured. Inspect the journal; retry only after confirming dispatch did not occur, or reconcile the claim.' };
   }
   const lock = accepted.token;
 
   let lastResult = null;
-  let lastSessionParams = null;
+  let lastSessionParams = config.sessionStrategy === 'issue' ? await journal({ op: 'load_session', ...args, prefix, token: lock }) : null;
+  if (lastSessionParams) {
+    let matches = false;
+    try {
+      matches = (!lastSessionParams.issueId || lastSessionParams.issueId === issueId) &&
+        (!lastSessionParams.endpoint || canonicalCompareUrl(lastSessionParams.endpoint) === canonicalCompareUrl(config.endpoint));
+    } catch {
+      await log('[a2a] Stored issue session has an invalid endpoint');
+    }
+    if (!matches) {
+      await log('[a2a] Ignoring issue session checkpoint for a different or invalid endpoint or issue');
+      lastSessionParams = null;
+    }
+  }
   let finalResult = null;
   let failureResult = null;
   const excludedIds = [];
@@ -142,8 +152,16 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
         res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
       }
       if (res?.exitCode === 0) {
-        if (!await journal({ op: 'complete_assignment', ...args, prefix, token: next.token })) throw new Error('Assignment claim could not be completed');
+        if (!await journal({ op: 'complete_assignment', ...args, prefix, token: next.token, session: config.sessionStrategy === 'issue' ? (res.sessionParams || null) : null })) throw new Error('Assignment claim could not be completed');
         lastResult = res;
+        lastSessionParams = res.sessionParams || lastSessionParams;
+        continue;
+      }
+      if (res?.resultJson?.commentId) {
+        // The reply exists even though a later operation failed; do not resend it.
+        if (!await journal({ op: 'complete_assignment', ...args, prefix, token: next.token, session: config.sessionStrategy === 'issue' ? (res.sessionParams || null) : null })) throw new Error('Assignment claim could not be completed');
+        lastResult = res;
+        finalResult = res;
         lastSessionParams = res.sessionParams || lastSessionParams;
         continue;
       }
@@ -169,7 +187,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
     }
     if (res?.exitCode === 0) {
-      if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token })) throw new Error('Comment claim could not be completed');
+      if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token, session: config.sessionStrategy === 'issue' ? (res.sessionParams || null) : null })) throw new Error('Comment claim could not be completed');
       lastResult = res;
       lastSessionParams = res.sessionParams || lastSessionParams;
       continue;
@@ -177,7 +195,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     if (res?.resultJson?.commentId) {
       // The reply was confirmed posted; a later failure (for example a status
       // PATCH) is reported but does not make this comment event retryable.
-      if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token })) throw new Error('Comment claim could not be completed');
+      if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token, session: config.sessionStrategy === 'issue' ? (res.sessionParams || null) : null })) throw new Error('Comment claim could not be completed');
       lastResult = res;
       finalResult = res;
       lastSessionParams = res.sessionParams || lastSessionParams;
@@ -193,5 +211,6 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   }
   if (failureResult) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
   if (finalResult) return lastSessionParams ? { ...finalResult, sessionParams: lastSessionParams } : finalResult;
-  return lastResult || { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
+  const result = lastResult || { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
+  return lastSessionParams ? { ...result, sessionParams: lastSessionParams } : result;
 }

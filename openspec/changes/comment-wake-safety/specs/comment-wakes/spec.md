@@ -32,11 +32,15 @@ When explicitly configured after a coordinated cutover, the adapter SHALL record
 - **THEN** the request is recorded and processed under the same issue lock before comments.
 
 ### Requirement: One lock holder drains the queue
-While holding the issue lock the adapter SHALL process pending verified comments in creation order until none remains. A concurrent wake SHALL record its IDs as pending and defer to the lock holder instead of failing.
+While holding the issue lock the adapter SHALL process pending verified comments in creation order until none remains. A concurrent wake SHALL record its IDs but report a visible failure while the lock is held, because the holder may have died. An operator must inspect the journal before any retry.
 
 #### Scenario: Concurrent wakes on one issue
 - **WHEN** a second wake registers IDs while another worker holds the issue lock
-- **THEN** its IDs become pending and the lock holder picks them up. If the lock was released first, the new wake acquires it. No wake strands pending events because it saw an extra ID.
+- **THEN** its IDs are recorded and the wake reports failure while the lock remains held; the current holder may still drain them. If the lock was released first, the new wake acquires it and drains pending work.
+
+#### Scenario: Wake races a pre-dispatch failure or an orphaned lock
+- **WHEN** a wake arrives while another worker holds the issue lock, including after that worker has died
+- **THEN** the new wake reports a failure requiring inspection, so it does not silently acknowledge work that the lock holder might leave pending. A claimed request is not retried until its external effects have been reconciled.
 
 #### Scenario: Quarantined event
 - **WHEN** a wake names an unverified, undated or pre-cutover event
@@ -69,13 +73,7 @@ The adapter SHALL dispatch the verified comment snapshot without re-fetching its
 
 ### Requirement: Recovery preserves verified work and session continuity
 
-A worker SHALL retry verification of already registered, awaiting-verification comments on a subsequent wake for the same issue. It SHALL snapshot the IDs before the authoritative API read so later arrivals are not judged against an earlier response. A failed API read SHALL leave those IDs awaiting verification. A lock holder SHALL check for and verify newly awaiting IDs before releasing the issue lock so a concurrent wake cannot leave them behind.
-
-A worker releasing its issue lock after a pre-dispatch failure SHALL atomically check for non-excluded pending work. If such work arrived, it SHALL continue draining before release; excluded failures remain pending for a later wake.
-
-When a peer reply was posted but a later operation failed, the event SHALL be completed without replay and its returned session parameters SHALL be used by subsequent events and retained in the final failure result.
-
-Operator reconciliation SHALL NOT promote an awaiting-verification or unverified quarantined comment directly to pending. A quarantined comment may be restored to pending only if it has a valid stored verified snapshot; claimed events require explicit operator disposition after examining the external effects.
+A worker SHALL retry verification of registered comments on a later wake, snapshotting IDs before the authoritative read. Failed reads leave IDs awaiting verification. The lock holder SHALL verify newly awaiting IDs before releasing the lock and atomically check for other pending work after a pre-dispatch failure. A posted reply is not replayed after a later failure. Operator reconciliation SHALL require a verified snapshot for pending replay.
 
 #### Scenario: Verification read fails and another wake arrives
 - **WHEN** a comment is registered and its verification read fails, then a later wake arrives for the same issue
@@ -88,6 +86,17 @@ Operator reconciliation SHALL NOT promote an awaiting-verification or unverified
 #### Scenario: Posted reply followed by a status failure
 - **WHEN** a reply is posted, its status update fails, and another comment is processed in the same drain
 - **THEN** the later dispatch and the final failure result preserve the most recent session parameters.
+
+### Requirement: Issue session checkpoints are atomic with completion
+For issue-scoped sessions, the journal SHALL commit the returned session checkpoint in the same transaction as the event completion and load it under the issue lock before later dispatches. A missing new session leaves the previous checkpoint unchanged. Operators may clear it only after workers are quiescent and the issue lock is absent.
+
+#### Scenario: Process dies after event completion
+- **WHEN** a successful event is committed and the worker exits before Paperclip persists its returned session
+- **THEN** after the retained lock is safely reconciled, the next worker using issue-scoped sessions loads the session checkpoint committed with that event before dispatching further work. Other session strategies do not receive this checkpoint.
+
+#### Scenario: Assignment reply posted but status failed
+- **WHEN** an assignment reply was posted but the subsequent status update fails
+- **THEN** the assignment is completed without replay, its returned issue session is checkpointed, subsequent events use that session, and the final result reports the failure.
 
 #### Scenario: Operator attempts to replay an unverified comment
 - **WHEN** an operator requests a pending state for a comment without a valid verified snapshot
