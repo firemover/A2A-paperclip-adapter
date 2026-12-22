@@ -1093,5 +1093,18 @@ test('non-journal coalesced wake fails without partially dispatching missing exp
   const fixture = makeFixture({ comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'a', wakeCommentIds: ['missing'] } });
   const result = await fixture.adapter.execute(fixture.ctx);
   assert.equal(result.exitCode, 1);
-  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 0);
+  assert.equal(fixture.calls.filter(c => c.body && c.url === ENDPOINT && ['message/send', 'message/stream'].includes(JSON.parse(c.body).method)).length, 0);
+});
+
+
+test('current request preserves ordered batch when scalar repeats its last item', async () => {
+  const comments = [{ id: 'a', body: 'ORDER_FIRST', createdAt: '2099-02-01T00:00:00Z' }, { id: 'b', body: 'ORDER_SECOND', createdAt: '2099-02-02T00:00:00Z' }];
+  const fixture = makeFixture({ comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'b', wakeCommentIds: ['a', 'b'] } });
+  const result = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(result.exitCode, 0, result.errorMessage);
+  const requests = fixture.calls.filter(c => c.body && c.url === ENDPOINT && JSON.parse(c.body).method === 'message/send');
+  assert.equal(requests.length, 1);
+  const text = JSON.parse(requests[0].body).params.message.parts[0].text;
+  const current = text.split('## Current Request').at(-1);
+  assert.match(current, /ORDER_FIRST[\s\S]*ORDER_SECOND/);
 });
