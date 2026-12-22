@@ -5,4 +5,4 @@
 - [x] 1.3 Handle coalesced `wakeCommentIds` in default mode without dropping earlier comments, and scope stale-assignment guard strictly to `issue_assigned` wakes.
 - [x] 1.4 Add `--comment-journal`, `--comment-cutover`, and `init-journal` to `bin/install.mjs`.
 - [x] 1.5 Add unit tests in `a2a-adapter.test.mjs` covering schema fields, manual `in_review` wakes, coalesced `wakeCommentIds`, and failing journal probe in `testEnvironment()`.
-- [ ] 1.6 When host `100.64.163.60` returns online, pull `main`, run `openspec validate a2a-paperclip-alignment --strict`, `npm test`, `python3 -m unittest comment_journal_test.py`, and hot-reload `a2a_agent` in Paperclip.
+- [x] 1.6 Verified on live host (`188.32.114.226:8822`): `openspec validate a2a-paperclip-alignment --strict` valid, `npm test` 110/110 passed, `python3 -m unittest comment_journal_test.py` 15/15 passed, `a2a_agent` hot-reloaded in Paperclip (27 UI fields, live `testEnvironment` pass against Ouroboros and fail-closed on missing journal).
