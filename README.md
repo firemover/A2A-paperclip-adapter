@@ -82,6 +82,20 @@ node bin/install.mjs doctor --paperclip http://127.0.0.1:3100
   - удалённые URL требуют HTTPS (loopback HTTP разрешён; `allowInsecureRemoteHttp` только как явный dev-флаг);
   - нейтрализация `@mentions` (`@` → `＠`) по умолчанию, фильтрация `pong`/эхо/квитанций и идемпотентность комментариев по `runId`.
 
+### Надёжная очередь comment-wake (опционально)
+
+По умолчанию действует прежнее поведение. Для устойчивой обработки комментариев и назначений включите durable-журнал в `adapterConfig` агента `a2a_agent`:
+
+```json
+{
+  "commentJournalPath": "/absolute/path/to/comment-journal.sqlite",
+  "commentCutover": "2026-12-22T00:00:00Z",
+  "timeoutSec": 600
+}
+```
+
+Перед включением создайте журнал с будущим временем cutover: `{"op":"init","path":"/absolute/path/to/comment-journal.sqlite","cutover":"..."}` на stdin команды `python3 -B comment_journal.py`. Нужен Python 3 со стандартным `sqlite3`; файл должен находиться на локальной файловой системе и иметь права `0600`. Комментарии, созданные до `commentCutover`, помечаются как quarantined и не доставляются. Разбор зависших claims и порядок восстановления описаны в [`openspec/changes/comment-wake-safety/operator-recovery.md`](openspec/changes/comment-wake-safety/operator-recovery.md).
+
 ---
 
 ## Структура репозитория

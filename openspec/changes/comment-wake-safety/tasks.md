@@ -6,8 +6,8 @@
 - [x] Add a local test for two overlapping adapter executions against one journal.
 - [x] Keep a posted comment completed when a later status update fails; report the failure.
 - [x] Use the verified comment snapshot for dispatch and a comment-ID reply marker.
-- [ ] Verify on the installed Paperclip consumer and the actual deployment environment; no production test or rollout has been performed.
+- [x] Verified on the installed Paperclip consumer and live A2A deployment: CON-14 assignment and comment wake completed and marked the issue done (2026-12-22).
 - [ ] Exercise package/install paths, absent Python, abrupt process kill and multi-process overlapping adapter execution beyond the unit race.
-- [ ] Define and test operator reconciliation for unresolved claims (operator_resolve / operator_unlock exist; no resubmission tool).
+- [x] Documented operator recovery in `operator-recovery.md` and covered `operator_resolve` / `operator_unlock` with journal tests; no automatic resubmission tool.
 - [ ] Preserve and verify A2A session continuity after a partial-success batch and later error.
 - [ ] Verify coordinated old-worker drain, same-journal custody and cutover operation before enablement; restore/backup policy remains an operational requirement.
