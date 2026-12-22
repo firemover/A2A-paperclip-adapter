@@ -999,3 +999,99 @@ test('durable pre-dispatch failure still drains another wake\'s pending comment'
   assert.equal(status.lock, null);
   assert.deepEqual(status.comments.map(row => [row[0], row[1]]), [['a', 'pending']]);
 });
+
+test('getConfigSchema exposes durable comment journal fields', () => {
+  const schema = getConfigSchema();
+  assert.ok(schema.fields.some(f => f.key === 'commentJournalPath'));
+  assert.ok(schema.fields.some(f => f.key === 'commentCutover'));
+});
+
+test('default mode delivers all coalesced wakeCommentIds in order without dropping earlier comments', async () => {
+  let sentPrompt = '';
+  const f = makeFixture({
+    context: {
+      wakeReason: 'issue_commented',
+      issueId: ISSUE_ID,
+      commentId: 'c2',
+      wakeCommentId: 'c2',
+      wakeCommentIds: ['c1', 'c2'],
+    },
+    comments: [
+      { id: 'c1', authorAgentId: OTHER_AGENT_ID, body: 'First coalesced note' },
+      { id: 'c2', authorAgentId: OTHER_AGENT_ID, body: 'Second coalesced note' },
+    ],
+    a2aHandler: (rpc) => {
+      if (rpc.method === 'message/send') {
+        sentPrompt = rpc.params.message.parts[0].text;
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Addressed both notes.' }] },
+        });
+      }
+      throw new Error(`Unexpected ${rpc.method}`);
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.match(sentPrompt, /First coalesced note/);
+  assert.match(sentPrompt, /Second coalesced note/);
+  assert.ok(sentPrompt.indexOf('First coalesced note') < sentPrompt.indexOf('Second coalesced note'));
+});
+
+test('manual wake on an in_review issue proceeds instead of exiting as a stale assignment', async () => {
+  const f = makeFixture({
+    context: { wakeReason: 'manual', issueId: ISSUE_ID },
+    issue: {
+      id: ISSUE_ID,
+      companyId: COMPANY_ID,
+      title: 'Review item',
+      description: 'Re-run analysis manually.',
+      status: 'in_review',
+      assigneeAgentId: AGENT_ID,
+    },
+    a2aHandler: (rpc) => Response.json({
+      jsonrpc: '2.0',
+      id: rpc.id,
+      result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Manual re-run completed.' }] },
+    }),
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  const commentPost = f.calls.find(c => c.url?.endsWith('/comments') && c.method === 'POST');
+  assert.ok(commentPost);
+  assert.match(JSON.parse(commentPost.body).body, /Manual re-run completed/);
+});
+
+test('testEnvironment fails closed when configured durable comment journal is missing or python is unavailable', async () => {
+  const f = makeFixture();
+  const r = await f.adapter.testEnvironment({
+    config: {
+      endpoint: ENDPOINT,
+      commentJournalPath: join(tmpdir(), 'nonexistent-paperclip-a2a-journal-99999.db'),
+      commentCutover: '2099-01-01T00:00:00Z',
+    },
+  });
+  assert.equal(r.status, 'fail');
+  assert.ok(r.checks.some(c => c.code === 'a2a-comment-journal' && c.level === 'error'));
+});
+
+
+test('non-journal coalesced wake preserves scalar and array IDs', async () => {
+  const comments = [{ id: 'a', body: 'alpha', createdAt: '2099-02-01T00:00:00Z' }, { id: 'b', body: 'beta', createdAt: '2099-02-02T00:00:00Z' }];
+  const fixture = makeFixture({ comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'a', wakeCommentIds: ['b'] } });
+  const result = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(result.exitCode, 0, result.errorMessage);
+  const requests = fixture.calls.filter(c => c.body && c.url === ENDPOINT && JSON.parse(c.body).method === 'message/send');
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].body, /alpha/);
+  assert.match(requests[0].body, /beta/);
+});
+
+test('non-journal coalesced wake fails without partially dispatching missing explicit IDs', async () => {
+  const comments = [{ id: 'a', body: 'alpha', createdAt: '2099-02-01T00:00:00Z' }];
+  const fixture = makeFixture({ comments, context: { wakeReason: 'issue_commented', issueId: ISSUE_ID, commentId: 'a', wakeCommentIds: ['missing'] } });
+  const result = await fixture.adapter.execute(fixture.ctx);
+  assert.equal(result.exitCode, 1);
+  assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 0);
+});
