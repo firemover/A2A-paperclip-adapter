@@ -996,6 +996,7 @@ export function createA2AAdapter({
           delay,
           runId: ctx.runId || 'run',
           pollIntervalMs: config.pollIntervalMs,
+          maxPolls: Math.max(1, Math.ceil((config.timeoutSec * 1000) / config.pollIntervalMs) + 2),
           onEvent: async (ev) => {
             await log(`[a2a:event] type=${ev.type} data=${JSON.stringify(ev)}`);
           },
