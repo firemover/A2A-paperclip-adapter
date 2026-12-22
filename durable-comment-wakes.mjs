@@ -7,22 +7,43 @@ import { fileURLToPath } from 'node:url';
 
 const journalScript = fileURLToPath(new URL('./comment_journal.py', import.meta.url));
 
+function pythonCommand() {
+  return (process.env.PAPERCLIP_A2A_PYTHON || 'python3').trim() || 'python3';
+}
+
 function journal(input) {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', ['-B', journalScript], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const py = pythonCommand();
+    const child = spawn(py, ['-B', journalScript], { stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', reject);
+    child.on('error', err => {
+      if (err?.code === 'ENOENT') {
+        reject(new Error(`Comment journal requires Python 3 ("${py}" not found in PATH)`));
+      } else {
+        reject(err);
+      }
+    });
     child.on('close', code => {
-      if (code !== 0) return reject(new Error(`Comment journal failed: ${stderr.slice(-1000)}`));
+      if (code !== 0) return reject(new Error(`Comment journal failed: ${stderr.slice(-1000) || `exit code ${code}`}`));
       try { resolve(JSON.parse(stdout)); } catch { reject(new Error('Invalid comment journal response')); }
     });
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify(input));
   });
+}
+
+export async function probeCommentJournal({ path, cutover }) {
+  const open = await journal({ op: 'list_open', path, cutover });
+  return { ok: true, openCount: Array.isArray(open) ? open.length : 0 };
+}
+
+export async function initCommentJournal({ path, cutover }) {
+  await journal({ op: 'init', path, cutover });
+  return { ok: true, path, cutover };
 }
 
 export async function processDurableComments({ ctx, config, issueId, wakeReason, isAssignmentWake = false, fetcher, readBoundedJson, executeAssignment, executeOne, log, clock = Date.now }) {

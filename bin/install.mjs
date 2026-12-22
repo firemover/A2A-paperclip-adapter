@@ -7,6 +7,7 @@ import {
   discoverAgentCard,
 } from '../a2a-client.mjs';
 import { ADAPTER_TYPE } from '../a2a-adapter.mjs';
+import { initCommentJournal } from '../durable-comment-wakes.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
@@ -54,6 +55,7 @@ Commands:
   connect                 Probe an A2A agent, run Paperclip test-environment, and create/update agent
   probe <endpoint>        Check an A2A agent's Agent Card, protocol, streaming, and auth schemes
   doctor                  Check Paperclip health, a2a_agent registration, config-schema, and ui-parser
+  init-journal            Initialize a shared SQLite durable comment journal (--path, --cutover)
 
 Common Options:
   --paperclip <url>       Paperclip base URL (default: $PAPERCLIP_URL or http://127.0.0.1:3100)
@@ -75,6 +77,8 @@ Connect / Probe Options:
   --session <strategy>    issue | agent | run (default: issue)
   --wake <mode>           issues | assigned_only | all (default: issues)
   --access-mode <mode>    actions | full_api | text_only (default: actions)
+  --comment-journal <p>   Optional absolute path to pre-initialized SQLite comment journal
+  --comment-cutover <iso> Optional ISO 8601 cutover timestamp with timezone
   --allow-http            Allow plain HTTP for non-loopback endpoints (dev only)
 
 Examples:
@@ -305,6 +309,8 @@ async function cmdConnect(args) {
     sessionStrategy: args.session || 'issue',
     wakeMode: args.wake || 'issues',
     paperclipAccessMode: args['access-mode'] || 'actions',
+    ...(args['comment-journal'] ? { commentJournalPath: args['comment-journal'] } : {}),
+    ...(args['comment-cutover'] ? { commentCutover: args['comment-cutover'] } : {}),
     ...(args['allow-http'] ? { allowInsecureRemoteHttp: true } : {}),
   };
 
@@ -376,6 +382,21 @@ async function cmdConnect(args) {
   return report;
 }
 
+async function cmdInitJournal(args) {
+  const path = args.path || args['comment-journal'];
+  const cutover = args.cutover || args['comment-cutover'];
+  if (!path || !cutover) {
+    throw new Error('init-journal requires --path <absolute-sqlite-path> and --cutover <ISO-8601-with-tz>');
+  }
+  const report = await initCommentJournal({ path, cutover });
+  if (args.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`OK: Initialized durable comment journal at ${path} (cutover: ${cutover})`);
+  }
+  return report;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const command = args._[0] || 'install';
@@ -389,6 +410,7 @@ async function main() {
     else if (command === 'probe') await cmdProbe(args);
     else if (command === 'doctor') await cmdDoctor(args);
     else if (command === 'connect') await cmdConnect(args);
+    else if (command === 'init-journal') await cmdInitJournal(args);
     else {
       throw new Error(`Unknown command "${command}". Run with --help for usage.`);
     }
