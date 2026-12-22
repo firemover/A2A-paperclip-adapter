@@ -11,3 +11,7 @@
 - [x] Documented operator recovery in `operator-recovery.md` and covered `operator_resolve` / `operator_unlock` with journal tests; no automatic resubmission tool.
 - [ ] Preserve and verify A2A session continuity after a partial-success batch and later error.
 - [ ] Verify coordinated old-worker drain, same-journal custody and cutover operation before enablement; restore/backup policy remains an operational requirement.
+- [x] Checkpoint issue-scoped sessions atomically with event completion, including a confirmed assignment reply followed by a failed status update; cover rollback, retained lock, abrupt process exit, peer changes and replay with local tests.
+- [x] Make every lock-contended wake visibly fail rather than assume that the lock holder will drain it; cover duplicate and orphaned-lock scenarios.
+- [ ] Provide and verify an automatic, bounded recovery consumer if unattended retries are required. Generic Paperclip adapter failure does not guarantee retry; current recovery requires journal inspection and an explicitly safe subsequent wake.
+- [ ] Verify checkpoint behavior through the actual Paperclip consumer, including its session clear/reset path and restart; agent-scoped session persistence is not covered by the issue checkpoint.

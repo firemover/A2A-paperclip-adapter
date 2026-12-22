@@ -788,9 +788,8 @@ test('durable ambiguous dispatch is never retried under another run', { skip: !p
   assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 1);
   assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 1);
   fixture.ctx.runId = 'retry';
-  // The blocked retry is recorded as pending and defers to the retained lock:
-  // it neither re-dispatches nor fails the wake.
-  assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 0);
+  // A duplicate is visibly unsuccessful while the ambiguous claim retains the lock.
+  assert.equal((await fixture.adapter.execute(fixture.ctx)).exitCode, 1);
   assert.equal(fixture.calls.filter(c => c.event === 'dispatch').length, 1);
 });
 
@@ -837,7 +836,8 @@ test('overlapping comment wakes drain under one issue lock in order', { skip: !p
   const pending = one.adapter.execute(one.ctx);
   await entered;
   const second = await two.adapter.execute(two.ctx);
-  assert.equal(second.exitCode, 0, second.errorMessage);
+  assert.equal(second.exitCode, 1);
+  assert.match(second.errorMessage, /delivery is not assured/);
   assert.equal(two.calls.filter(c => c.event === 'dispatch').length, 0);
   release();
   const first = await pending;
@@ -907,7 +907,8 @@ test('durable holder drains an assignment queued by a concurrent wake', { skip: 
   const first = one.adapter.execute(one.ctx);
   await entered;
   const queued = await two.adapter.execute(two.ctx);
-  assert.equal(queued.exitCode, 0, queued.errorMessage);
+  assert.equal(queued.exitCode, 1);
+  assert.match(queued.errorMessage, /delivery is not assured/);
   release();
   const result = await first;
   assert.equal(result.exitCode, 0, result.errorMessage);
@@ -942,7 +943,8 @@ test('durable comment dispatches its verified snapshot when the comment was edit
   const first = one.adapter.execute(one.ctx);
   await entered;
   const queued = await two.adapter.execute(two.ctx);
-  assert.equal(queued.exitCode, 0, queued.errorMessage);
+  assert.equal(queued.exitCode, 1);
+  assert.match(queued.errorMessage, /delivery is not assured/);
   comments[1].body = 'EDITED_BODY';
   release();
   const result = await first;
@@ -978,7 +980,8 @@ test('durable pre-dispatch failure still drains another wake\'s pending comment'
   const first = one.adapter.execute(one.ctx);
   await entered;
   const queued = await two.adapter.execute(two.ctx);
-  assert.equal(queued.exitCode, 0, queued.errorMessage);
+  assert.equal(queued.exitCode, 1);
+  assert.match(queued.errorMessage, /delivery is not assured/);
   fail = false;
   release();
   const result = await first;
