@@ -325,3 +325,94 @@ class JournalTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, 'journal.db')
+        CommentJournal(self.path, CUTOVER, initialize=True).close()
+        self.journal = CommentJournal(self.path, CUTOVER)
+
+    def tearDown(self):
+        self.journal.close()
+        self.tmp.cleanup()
+
+    def accept_one(self, ident):
+        from comment_journal_recovery import accept
+        self.journal.register(PREFIX, [ident])
+        ids = self.journal.awaiting_verification(PREFIX)
+        return accept(self.journal, PREFIX, [item(i) for i in ids], lease_sec=60)
+
+    def expire_lease(self):
+        self.journal.db.execute("UPDATE issue_leases SET expires_at='2000-01-01T00:00:00.000000+00:00'")
+        self.journal.db.commit()
+
+    def test_acquire_creates_lock_and_renew_extends_lease(self):
+        from comment_journal_recovery import acquire, renew
+        got = acquire(self.journal, PREFIX, lease_sec=30)
+        self.assertTrue(got['token'])
+        self.assertFalse(got['takeover'])
+        self.assertEqual(got['claimed'], 0)
+        self.assertTrue(renew(self.journal, PREFIX, got['token'], lease_sec=60))
+        self.assertFalse(renew(self.journal, PREFIX, 'wrong-token', lease_sec=60))
+        again = acquire(self.journal, PREFIX, lease_sec=30)
+        self.assertIsNone(again['token'])
+        self.assertEqual(again['claimed'], 0)
+
+    def test_expired_lock_takeover_only_without_claims(self):
+        from comment_journal_recovery import accept, acquire
+        first = self.accept_one('comment')
+        self.assertTrue(first['token'])
+        self.assertIsNone(acquire(self.journal, PREFIX, lease_sec=30)['token'])
+        self.expire_lease()
+        second = acquire(self.journal, PREFIX, lease_sec=30)
+        self.assertTrue(second['token'])
+        self.assertTrue(second['takeover'])
+        claimed = self.journal.claim_next(PREFIX, second['token'])
+        self.assertEqual(claimed['kind'], 'comment')
+        self.expire_lease()
+        blocked = acquire(self.journal, PREFIX, lease_sec=30)
+        self.assertIsNone(blocked['token'])
+        self.assertEqual(blocked['claimed'], 1)
+
+    def test_release_quarantines_after_max_attempts(self):
+        from comment_journal_recovery import release_comment
+        got = self.accept_one('comment')
+        token = got['token']
+        claim = self.journal.claim_next(PREFIX, token)
+        self.assertEqual(claim['kind'], 'comment')
+        self.assertTrue(release_comment(self.journal, KEY, claim['token'], 2))
+        row = self.journal.db.execute("SELECT state, token FROM comments WHERE comment='comment'").fetchone()
+        self.assertEqual(row[0], 'pending')
+        claim = self.journal.claim_next(PREFIX, token)
+        self.assertEqual(claim['kind'], 'comment')
+        self.assertTrue(release_comment(self.journal, KEY, claim['token'], 2))
+        row = self.journal.db.execute("SELECT state, reason FROM comments WHERE comment='comment'").fetchone()
+        self.assertEqual(row[0], 'quarantined')
+        self.assertEqual(row[1], 'max_attempts')
+        self.assertIsNone(self.journal.claim_next(PREFIX, token))
+        self.assertTrue(self.journal.end(PREFIX, token)['released'])
+
+    def test_release_assignment_quarantines_after_max_attempts(self):
+        from comment_journal_recovery import acquire, release_assignment
+        token = acquire(self.journal, PREFIX, lease_sec=30)['token']
+        self.journal.request_assignment(PREFIX)
+        claim = self.journal.claim_next(PREFIX, token)
+        self.assertEqual(claim['kind'], 'assignment')
+        self.assertTrue(release_assignment(self.journal, PREFIX, claim['token'], 1))
+        row = self.journal.db.execute("SELECT state FROM assignments WHERE company='company' AND agent='agent' AND issue='issue'").fetchone()
+        self.assertEqual(row[0], 'quarantined')
+        self.assertIsNone(self.journal.claim_next(PREFIX, token))
+        self.assertTrue(self.journal.end(PREFIX, token)['released'])
+
+    def test_expired_holder_cannot_renew_or_claim_before_takeover(self):
+        from comment_journal_recovery import acquire, renew
+        got = self.accept_one('comment')
+        self.expire_lease()
+        self.assertFalse(renew(self.journal, PREFIX, got['token'], 30))
+        with self.assertRaisesRegex(ValueError, 'lease missing or expired'):
+            self.journal.claim_next(PREFIX, got['token'])
+        next_holder = acquire(self.journal, PREFIX, 30)
+        self.assertTrue(next_holder['takeover'])
+        self.assertEqual(self.journal.claim_next(PREFIX, next_holder['token'])['id'], 'comment')

@@ -107,7 +107,7 @@ class CommentJournal:
         prefix = _prefix(prefix)
         self.db.execute("INSERT OR IGNORE INTO assignments VALUES (?,?,?,'pending',NULL)", prefix)
 
-    def accept(self, prefix, items):
+    def accept(self, prefix, items, lease_sec=None):
         """Apply verification to registered IDs and try to acquire the issue lock.
 
         items: [{'id': str, 'verified': bool, 'createdAt': str|null}, ...]
@@ -141,8 +141,15 @@ class CommentJournal:
                     self.db.execute("UPDATE comments SET state='quarantined',reason=?,created_at=? WHERE company=? AND agent=? AND issue=? AND comment=? AND state='pending' AND reason='awaiting_verification'", (reason, created, *key))
                 else:
                     self.db.execute("UPDATE comments SET reason=NULL,created_at=?,body=?,author=? WHERE company=? AND agent=? AND issue=? AND comment=? AND state='pending' AND reason='awaiting_verification'", (created, body, author, *key))
-            cur = self.db.execute('INSERT OR IGNORE INTO issue_locks VALUES (?,?,?,?)', (*prefix, token))
+            # Lock and lease share this transaction; missing leases are never
+            # evidence that a potentially running legacy holder is dead.
+            from comment_journal_recovery import ensure_tables, deadline, lease_seconds
+            ensure_tables(self.db)
+            outstanding = self.db.execute("SELECT (SELECT COUNT(*) FROM comments WHERE company=? AND agent=? AND issue=? AND state='claimed') + (SELECT COUNT(*) FROM assignments WHERE company=? AND agent=? AND issue=? AND state='claimed')", (*prefix, *prefix)).fetchone()[0]
+            cur = self.db.execute('INSERT OR IGNORE INTO issue_locks SELECT ?,?,?,? WHERE ?=0', (*prefix, token, outstanding))
             acquired = bool(cur.rowcount)
+            if acquired:
+                self.db.execute('INSERT INTO issue_leases VALUES (?,?,?,?,?) ON CONFLICT(company,agent,issue) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at', (*prefix, token, deadline(lease_seconds(lease_sec))))
             pending = self.db.execute("SELECT COUNT(*) FROM comments WHERE company=? AND agent=? AND issue=? AND state='pending' AND reason IS NULL", prefix).fetchone()[0]
             claimed = self.db.execute("SELECT COUNT(*) FROM comments WHERE company=? AND agent=? AND issue=? AND state='claimed'", prefix).fetchone()[0]
             claimed += self.db.execute("SELECT COUNT(*) FROM assignments WHERE company=? AND agent=? AND issue=? AND state='claimed'", prefix).fetchone()[0]
@@ -161,6 +168,11 @@ class CommentJournal:
         lock = self.db.execute('SELECT token FROM issue_locks WHERE company=? AND agent=? AND issue=?', prefix).fetchone()
         if not lock or lock[0] != token:
             raise ValueError('issue lock not held')
+        from comment_journal_recovery import now, parse
+        lease = self.db.execute('SELECT token, expires_at FROM issue_leases WHERE company=? AND agent=? AND issue=?', prefix).fetchone()
+        expiry = parse(lease[1]) if lease and lease[0] == token else None
+        if expiry is None or expiry <= now():
+            raise ValueError('issue lease missing or expired')
 
     def claim_next(self, prefix, token, exclude_ids=(), exclude_assignment=False):
         """Claim the next pending assignment or earliest verified comment."""
@@ -310,6 +322,21 @@ class CommentJournal:
     def list_open(self):
         return self.db.execute("SELECT company,agent,issue FROM issue_locks UNION SELECT company,agent,issue FROM comments WHERE state IN ('pending','claimed','quarantined') UNION SELECT company,agent,issue FROM assignments WHERE state IN ('pending','claimed') ORDER BY 1,2,3").fetchall()
 
+    def list_recovery_candidates(self, company, agent):
+        """List actionable prefixes only; unresolved claims require human reconciliation."""
+        if not isinstance(company, str) or not company.strip() or not isinstance(agent, str) or not agent.strip():
+            raise ValueError('company and agent required')
+        return self.db.execute("""
+            SELECT company, agent, issue FROM (
+              SELECT company, agent, issue FROM comments WHERE state='pending'
+              UNION SELECT company, agent, issue FROM assignments WHERE state='pending'
+            ) AS work
+            WHERE company=? AND agent=?
+              AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.company=work.company AND c.agent=work.agent AND c.issue=work.issue AND c.state='claimed')
+              AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.company=work.company AND a.agent=work.agent AND a.issue=work.issue AND a.state='claimed')
+            ORDER BY issue
+        """, (company, agent)).fetchall()
+
     def status(self, prefix):
         prefix = _prefix(prefix)
         lock = self.db.execute('SELECT token FROM issue_locks WHERE company=? AND agent=? AND issue=?', prefix).fetchone()
@@ -352,6 +379,9 @@ class CommentJournal:
             raise
 
 
+from comment_journal_recovery import accept as _recovery_accept, acquire as _recovery_acquire, release_assignment as _recovery_release_assignment, release_comment as _recovery_release_comment, renew as _recovery_renew
+
+
 def _main():
     import json
     import sys
@@ -369,7 +399,7 @@ def _main():
             journal.request_assignment(data['prefix'])
             value = True
         elif data['op'] == 'accept':
-            value = journal.accept(data['prefix'], data['items'])
+            value = _recovery_accept(journal, data['prefix'], data['items'], data.get('leaseSec'))
         elif data['op'] == 'claim_next':
             value = journal.claim_next(data['prefix'], data['token'], data.get('exclude') or [], bool(data.get('excludeAssignment')))
         elif data['op'] == 'load_session':
@@ -377,17 +407,23 @@ def _main():
         elif data['op'] == 'complete_comment':
             value = journal.complete_comment(data['key'], data['token'], data.get('session'))
         elif data['op'] == 'release_comment':
-            value = journal.release_comment(data['key'], data['token'])
+            value = _recovery_release_comment(journal, data['key'], data['token'], data.get('maxAttempts'))
         elif data['op'] == 'complete_assignment':
             value = journal.complete_assignment(data['prefix'], data['token'], data.get('session'))
         elif data['op'] == 'release_assignment':
-            value = journal.release_assignment(data['prefix'], data['token'])
+            value = _recovery_release_assignment(journal, data['prefix'], data['token'], data.get('maxAttempts'))
         elif data['op'] == 'end':
             value = journal.end(data['prefix'], data['token'])
         elif data['op'] == 'abandon':
             value = journal.abandon(data['prefix'], data['token'], data.get('exclude') or [], bool(data.get('excludeAssignment')))
+        elif data['op'] == 'acquire':
+            value = _recovery_acquire(journal, data['prefix'], data.get('leaseSec'))
+        elif data['op'] == 'renew_lock':
+            value = _recovery_renew(journal, data['prefix'], data['token'], data.get('leaseSec'))
         elif data['op'] == 'list_open':
             value = journal.list_open()
+        elif data['op'] == 'list_recovery_candidates':
+            value = journal.list_recovery_candidates(data['company'], data['agent'])
         elif data['op'] == 'status':
             value = journal.status(data['prefix'])
         elif data['op'] == 'operator_resolve':

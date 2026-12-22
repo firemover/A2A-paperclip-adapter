@@ -47,6 +47,11 @@ export async function initCommentJournal({ path, cutover }) {
   return { ok: true, path, cutover };
 }
 
+const DEFAULT_LEASE_SEC = 300;
+const DEFAULT_LOCK_WAIT_STEPS = 15;
+const DEFAULT_LOCK_POLL_MS = 200;
+const DEFAULT_MAX_ATTEMPTS = 3;
+
 export async function processDurableComments({ ctx, config, issueId, wakeReason, isAssignmentWake = false, fetcher, readBoundedJson, executeAssignment, executeOne, log, clock = Date.now }) {
   const context = ctx.context || {};
   const scalar = config.wakeMode === 'assigned_only' ? [] : [context.commentId, context.wakeCommentId].filter(x => x != null);
@@ -56,14 +61,20 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   if (rawIds.length > 100 || rawIds.some(id => typeof id !== 'string' || !id.trim() || id !== id.trim() || id.length > 256)) throw new Error('Invalid or excessive explicit comment IDs');
   const ids = [...new Set(rawIds)];
   const commentReason = ['issue_commented', 'issue_mentioned', 'issue_reopened_via_comment'].includes(wakeReason);
+  const recoveryWake = wakeReason === 'a2a_journal_recovery';
+  if (recoveryWake && (ids.length || isAssignmentWake)) throw new Error('Recovery wake cannot register new work');
   if (!ids.length) {
     if (commentReason) throw new Error('Comment wake has no explicit comment ID; quarantined from dispatch');
-    if (!isAssignmentWake) return null;
+    if (!isAssignmentWake && !recoveryWake) return null;
   }
   if (!issueId || !ctx.agent?.id || !ctx.agent?.companyId || !ctx.authToken) throw new Error('Comment wake missing issue, company, agent, or scoped authentication');
   if (clock() < Date.parse(config.commentCutover)) throw new Error('Comment journal cutover has not yet been reached; no dispatch');
   const prefix = [ctx.agent.companyId, ctx.agent.id, issueId];
   const args = { path: config.commentJournalPath, cutover: config.commentCutover };
+  const leaseSec = Number.isInteger(config.commentLeaseSec) && config.commentLeaseSec > 0 ? config.commentLeaseSec : DEFAULT_LEASE_SEC;
+  const maxAttempts = Number.isInteger(config.commentMaxAttempts) && config.commentMaxAttempts > 0 ? config.commentMaxAttempts : DEFAULT_MAX_ATTEMPTS;
+  const lockWaitSteps = Number.isInteger(config.commentLockWaitSteps) && config.commentLockWaitSteps >= 0 ? config.commentLockWaitSteps : DEFAULT_LOCK_WAIT_STEPS;
+  const lockPollMs = Number.isInteger(config.commentLockPollMs) && config.commentLockPollMs > 0 ? config.commentLockPollMs : DEFAULT_LOCK_POLL_MS;
   await journal({ op: 'register', ...args, prefix, ids });
   if (isAssignmentWake) await journal({ op: 'request_assignment', ...args, prefix });
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(config.timeoutSec * 1000)]) : AbortSignal.timeout(config.timeoutSec * 1000);
@@ -78,6 +89,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   const verifyAwaiting = async verificationIds => {
     const issue = await get(`/issues/${encoded}`);
     if (issue?.id !== issueId || issue?.companyId !== ctx.agent.companyId) throw new Error('Issue identity or company mismatch');
+    if (recoveryWake && issue.assigneeAgentId !== ctx.agent.id) throw new Error('Recovery issue is no longer assigned to this agent');
     const comments = await get(`/issues/${encoded}/comments`);
     if (!Array.isArray(comments)) throw new Error('Invalid comments response');
     const items = verificationIds.map(id => {
@@ -93,7 +105,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
         author: typeof comment?.authorAgentId === 'string' ? comment.authorAgentId : null,
       };
     });
-    return journal({ op: 'accept', ...args, prefix, items });
+    return journal({ op: 'accept', ...args, prefix, items, leaseSec });
   };
   // Snapshot registered IDs before fetching comments; later arrivals stay
   // awaiting verification rather than being judged against an older response.
@@ -102,11 +114,20 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   for (const [id, state, reason] of accepted.quarantined || []) {
     await log(`[a2a] Comment ${id} requires reconciliation: ${state}${reason ? ` (${reason})` : ''}`);
   }
-  if (!accepted.token) {
-    await log('[a2a] Wake recorded but issue lock is held; delivery is not assured and may need reconciliation');
-    return { exitCode: 1, signal: null, timedOut: false, summary: 'Wake needs attention', errorMessage: 'Issue lock is held; this wake is recorded but delivery is not assured. Inspect the journal; retry only after confirming dispatch did not occur, or reconcile the claim.' };
+  let lock = accepted.token;
+  if (!lock) {
+    // Bounded wait: the holder may finish or its lease may expire. Takeover
+    // is possible only when the lock is expired and nothing is claimed.
+    for (let step = 0; step < lockWaitSteps && !lock; step += 1) {
+      await new Promise(resolve => setTimeout(resolve, lockPollMs));
+      const acquired = await journal({ op: 'acquire', ...args, prefix, leaseSec });
+      if (acquired?.token) lock = acquired.token;
+    }
   }
-  const lock = accepted.token;
+  if (!lock) {
+    await log('[a2a] Wake recorded but issue lock is held; bounded wait expired and delivery is not assured');
+    return { exitCode: 1, signal: null, timedOut: false, summary: 'Wake needs attention', errorMessage: 'Issue lock is held after the bounded wait; this wake is recorded but delivery is not assured. Inspect the journal; retry only after confirming dispatch did not occur, or reconcile the claim.' };
+  }
 
   let lastResult = null;
   let lastSessionParams = config.sessionStrategy === 'issue' ? await journal({ op: 'load_session', ...args, prefix, token: lock }) : null;
@@ -134,6 +155,10 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   });
 
   while (true) {
+    if (!await journal({ op: 'renew_lock', ...args, prefix, token: lock, leaseSec })) {
+      await log('[a2a] Issue lock was lost or expired before the next claim');
+      return reconcile('Issue lock was lost or expired during wake processing; delivery is not assured');
+    }
     const next = await journal({ op: 'claim_next', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
     if (!next) {
       const lateIds = await journal({ op: 'awaiting_verification', ...args, prefix });
@@ -188,7 +213,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       }
       if (!dispatched) {
         // Keep draining other pending events; this request is retried by a later wake.
-        await journal({ op: 'release_assignment', ...args, prefix, token: next.token });
+        await journal({ op: 'release_assignment', ...args, prefix, token: next.token, maxAttempts });
         excludeAssignment = true;
         failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Assignment execution failed' };
         continue;
@@ -223,7 +248,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       continue;
     }
     if (!dispatched) {
-      await journal({ op: 'release_comment', ...args, key: [...prefix, id], token: next.token });
+      await journal({ op: 'release_comment', ...args, key: [...prefix, id], token: next.token, maxAttempts });
       excludedIds.push(id);
       failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Comment execution failed' };
       continue;

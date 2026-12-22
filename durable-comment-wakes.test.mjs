@@ -15,7 +15,7 @@ function harness(path) {
   let failRead = false;
   const args = {
     ctx: { context: {}, agent: { id: 'agent', companyId: 'company' }, authToken: 'test-token' },
-    config: { commentJournalPath: path, commentCutover: cutover, timeoutSec: 10, paperclipApiUrl: 'http://example.invalid' },
+    config: { commentJournalPath: path, commentCutover: cutover, timeoutSec: 10, paperclipApiUrl: 'http://example.invalid', commentLockWaitSteps: 2, commentLockPollMs: 1 },
     issueId: 'issue', wakeReason: 'issue_commented',
     fetcher: async url => { if (failRead) throw Error('read failed'); return url.endsWith('/comments') ? comments : { id: 'issue', companyId: 'company' }; },
     readBoundedJson: async response => response,
@@ -287,5 +287,132 @@ test('posted assignment with status failure checkpoints session and drains next 
     const replay = await processDurableComments(h.args);
     assert.equal(replay.exitCode, 0);
     assert.deepEqual(replay.sessionParams, { contextId: 'assignment' });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+function journalOp(input) {
+  const r = spawnSync('python3', ['-B', fileURLToPath(new URL('./comment_journal.py', import.meta.url))], { input: JSON.stringify(input), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+function sqliteQuery(path, sql, ...params) {
+  const r = spawnSync('python3', ['-c', 'import sqlite3,sys,json; db=sqlite3.connect(sys.argv[1]); print(json.dumps(db.execute(sys.argv[2], sys.argv[3:]).fetchall()))', path, sql, ...params], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+function sqliteExec(path, sql, ...params) {
+  const r = spawnSync('python3', ['-c', 'import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute(sys.argv[2], sys.argv[3:]); db.commit()', path, sql, ...params], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+}
+
+const prefix = ['company', 'agent', 'issue'];
+const expired = "UPDATE issue_leases SET expires_at='2000-01-01T00:00:00.000000+00:00' WHERE company=? AND agent=? AND issue=?";
+
+test('pending event behind an expired lock is delivered automatically by the next wake (lease takeover)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.args.config.commentLockWaitSteps = 2;
+    h.args.config.commentLockPollMs = 1;
+    const held = journalOp({ op: 'acquire', path, cutover, prefix, leaseSec: 300 });
+    assert.ok(held.token);
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover });
+    h.args.ctx.context.commentId = 'first';
+    const first = await processDurableComments(h.args);
+    assert.equal(first.exitCode, 1);
+    assert.match(first.errorMessage, /Issue lock is held/);
+    sqliteExec(path, expired, ...prefix);
+    const seen = [];
+    h.args.executeOne = async id => { seen.push(id); return { exitCode: 0 }; };
+    const second = await processDurableComments(h.args);
+    assert.deepEqual(seen, ['first']);
+    assert.equal(second.exitCode, 0);
+    assert.deepEqual(sqliteQuery(path, 'SELECT token FROM issue_locks'), []);
+    assert.equal(sqliteQuery(path, "SELECT state FROM comments WHERE comment='first'")[0][0], 'completed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('claimed event blocks lease takeover and automatic repetition', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.args.config.commentLockWaitSteps = 2;
+    h.args.config.commentLockPollMs = 1;
+    const held = journalOp({ op: 'acquire', path, cutover, prefix, leaseSec: 300 });
+    assert.ok(held.token);
+    journalOp({ op: 'register', path, cutover, prefix, ids: ['claimed-1'] });
+    journalOp({ op: 'accept', path, cutover, prefix, items: [{ id: 'claimed-1', verified: true, createdAt: cutover, body: 'x', author: 'other' }] });
+    const claimed = journalOp({ op: 'claim_next', path, cutover, prefix, token: held.token });
+    assert.equal(claimed.kind, 'comment');
+    sqliteExec(path, expired, ...prefix);
+    let called = 0;
+    h.args.executeOne = async () => { called += 1; return { exitCode: 0 }; };
+    h.comments.push({ id: 'second', body: 'two', createdAt: cutover });
+    h.args.ctx.context.commentId = 'second';
+    const res = await processDurableComments(h.args);
+    assert.equal(res.exitCode, 1);
+    assert.match(res.errorMessage, /Issue lock is held/);
+    assert.equal(called, 0);
+    assert.equal(sqliteQuery(path, "SELECT state FROM comments WHERE comment='claimed-1'")[0][0], 'claimed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('repeatedly failing pending comment is quarantined after bounded attempts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.args.config.commentMaxAttempts = 2;
+    h.comments.push({ id: 'flaky', body: 'x', createdAt: cutover });
+    h.args.ctx.context.commentId = 'flaky';
+    let calls = 0;
+    h.args.executeOne = async () => { calls += 1; return { exitCode: 1, errorMessage: 'boom' }; };
+    const first = await processDurableComments(h.args);
+    assert.equal(first.exitCode, 1);
+    const second = await processDurableComments(h.args);
+    assert.equal(second.exitCode, 1);
+    assert.equal(calls, 2);
+    assert.equal(sqliteQuery(path, "SELECT state FROM comments WHERE comment='flaky'")[0][0], 'quarantined');
+    const third = await processDurableComments(h.args);
+    assert.equal(third.exitCode, 0);
+    assert.equal(calls, 2);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('recovery-only wake drains previously registered work and cannot synthesize assignment', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-recovery-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.comments.push({ id: 'later', body: 'hello', createdAt: cutover });
+    const registered = spawnSync('python3', ['-B', fileURLToPath(new URL('./comment_journal.py', import.meta.url))], {
+      input: JSON.stringify({ op: 'register', path, cutover, prefix: ['company', 'agent', 'issue'], ids: ['later'] }), encoding: 'utf8',
+    });
+    assert.equal(registered.status, 0, registered.stderr);
+    h.args.wakeReason = 'a2a_journal_recovery';
+    h.args.fetcher = async url => url.endsWith('/comments') ? h.comments : { id: 'issue', companyId: 'company', assigneeAgentId: 'agent' };
+    const seen = [];
+    h.args.executeOne = async id => { seen.push(id); return { exitCode: 0 }; };
+    h.args.executeAssignment = async () => { throw Error('recovery invented assignment'); };
+    const result = await processDurableComments(h.args);
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(seen, ['later']);
+    h.args.ctx.context.commentId = 'other';
+    await assert.rejects(processDurableComments(h.args), /cannot register new work/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('recovery rejects an issue reassigned away from the agent', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-recovery-'));
+  try {
+    const h = harness(join(dir, 'journal.db'));
+    h.args.wakeReason = 'a2a_journal_recovery';
+    h.args.fetcher = async () => ({ id: 'issue', companyId: 'company', assigneeAgentId: 'other' });
+    await assert.rejects(processDurableComments(h.args), /no longer assigned/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
