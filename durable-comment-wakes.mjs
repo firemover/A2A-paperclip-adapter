@@ -114,7 +114,9 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
           }
           continue;
         } catch (err) {
-          await log(`[a2a] Pending comment verification failed: ${err instanceof Error ? err.message : String(err)}`);
+          const detail = err instanceof Error ? err.message : String(err);
+          await log(`[a2a] Pending comment verification failed: ${detail}`);
+          failureResult = failureResult || { exitCode: 1, signal: null, timedOut: false, summary: 'Comment wake verification failed', errorMessage: detail };
         }
       }
       const ended = await journal({ op: 'end', ...args, prefix, token: lock });
@@ -135,7 +137,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     let res;
     if (next.kind === 'assignment') {
       try {
-        res = await executeAssignment({ onDispatch });
+        res = await executeAssignment({ onDispatch, sessionParams: lastSessionParams });
       } catch (err) {
         res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
       }

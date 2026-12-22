@@ -67,6 +67,70 @@ test('a concurrent registration during the comments read is drained by the lock 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('late verification read failure is reported and retried by a later wake', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover }, { id: 'second', body: 'two', createdAt: '2099-01-02T00:00:00.000Z' });
+    h.args.ctx.context.commentId = 'first';
+    const originalFetcher = h.args.fetcher;
+    let commentsCalls = 0;
+    let failLate = true;
+    h.args.fetcher = async (url, options) => {
+      const response = await originalFetcher(url, options);
+      if (url.endsWith('/comments')) {
+        commentsCalls += 1;
+        if (commentsCalls === 1) {
+          const result = spawnSync('python3', ['-B', fileURLToPath(new URL('./comment_journal.py', import.meta.url))], {
+            input: JSON.stringify({ op: 'register', path, cutover, prefix: ['company', 'agent', 'issue'], ids: ['second'] }),
+            encoding: 'utf8',
+          });
+          assert.equal(result.status, 0, result.stderr);
+        }
+        if (commentsCalls === 2 && failLate) throw new Error('late read failed');
+      }
+      return response;
+    };
+    const seen = [];
+    h.args.executeOne = async id => { seen.push(id); return { exitCode: 0 }; };
+    const first = await processDurableComments(h.args);
+    assert.equal(first.exitCode, 1);
+    assert.deepEqual(seen, ['first']);
+    failLate = false;
+    const second = await processDurableComments(h.args);
+    assert.equal(second.exitCode, 0);
+    assert.deepEqual(seen, ['first', 'second']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('assignment queued during comment drain uses latest session parameters', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover });
+    h.args.ctx.context.commentId = 'first';
+    let assignmentSession = 'not-called';
+    h.args.executeOne = async id => {
+      assert.equal(id, 'first');
+      const result = spawnSync('python3', ['-B', fileURLToPath(new URL('./comment_journal.py', import.meta.url))], {
+        input: JSON.stringify({ op: 'request_assignment', path, cutover, prefix: ['company', 'agent', 'issue'] }),
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return { exitCode: 0, sessionParams: { sessionId: 's1' } };
+    };
+    h.args.executeAssignment = async ({ sessionParams }) => {
+      assignmentSession = sessionParams;
+      return { exitCode: 0 };
+    };
+    const result = await processDurableComments(h.args);
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(assignmentSession, { sessionId: 's1' });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('posted reply with later failure chains its session to subsequent events and result', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
   try {
