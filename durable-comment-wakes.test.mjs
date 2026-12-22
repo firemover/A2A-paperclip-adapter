@@ -416,3 +416,21 @@ test('recovery rejects an issue reassigned away from the agent', async () => {
     await assert.rejects(processDurableComments(h.args), /no longer assigned/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+
+test('configured comment lease below the wake timeout is raised to timeout + 60', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-test-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.args.config.timeoutSec = 1800;
+    h.args.config.commentLeaseSec = 900;
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover });
+    h.args.ctx.context.commentId = 'first';
+    await processDurableComments(h.args);
+    const q = spawnSync('python3', ['-B', '-c', 'import sqlite3,sys;r=sqlite3.connect(sys.argv[1]).execute("select expires_at from issue_leases").fetchall();print(r[-1][0] if r else "")', path], { encoding: 'utf8' });
+    const expires = Date.parse((q.stdout || '').trim());
+    assert.ok(Number.isFinite(expires), `no lease row: ${q.stderr}`);
+    assert.ok(expires - Date.now() > 1700 * 1000, 'lease was not raised above timeout');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
