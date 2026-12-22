@@ -877,7 +877,7 @@ export function createA2AAdapter({
               triggerComments = [verifiedSnapshot];
             } else {
               const batchedIds = Array.isArray(ctx.context?.wakeCommentIds) ? ctx.context.wakeCommentIds : [];
-              const explicitIds = [...new Set([ctx.context?.commentId, ctx.context?.wakeCommentId, ...batchedIds].map(readString).filter(Boolean))];
+              const explicitIds = [...new Set([...batchedIds, ctx.context?.commentId, ctx.context?.wakeCommentId].map(readString).filter(Boolean))];
               if (explicitIds.length > 0) {
                 triggerComments = explicitIds.map(id => comments.find(c => c?.id === id)).filter(Boolean);
                 if (triggerComments.length && triggerComments.length !== explicitIds.length) {
