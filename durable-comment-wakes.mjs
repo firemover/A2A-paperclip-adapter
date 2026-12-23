@@ -129,9 +129,22 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   }
   if (!lock) {
     await log('[a2a] Wake recorded but issue lock is held; bounded wait expired and delivery is not assured');
-    return { exitCode: 1, signal: null, timedOut: false, summary: 'Wake needs attention', errorMessage: 'Issue lock is held after the bounded wait; this wake is recorded but delivery is not assured. Inspect the journal; retry only after confirming dispatch did not occur, or reconcile the claim.' };
+    const bootstrapRecovery = { kind: 'bootstrap', providerWorkStarted: false };
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      summary: 'Wake needs attention',
+      errorMessage: 'Issue lock is held after the bounded wait; this wake is recorded but delivery is not assured. Inspect the journal; retry only after confirming dispatch did not occur, or reconcile the claim.',
+      executionRecovery: bootstrapRecovery,
+      resultJson: {
+        executionRecovery: bootstrapRecovery,
+        ...(ctx.signal?.aborted ? { executionCancellation: { state: 'acknowledged', forced: false } } : {}),
+      },
+    };
   }
 
+  let anyWorkDispatched = false;
   let lastResult = null;
   let lastSessionParams = config.sessionStrategy === 'issue' ? await journal({ op: 'load_session', ...args, prefix, token: lock }) : null;
   if (lastSessionParams) {
@@ -162,6 +175,21 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}),
     };
   };
+  const withBootstrapIfIdle = (base, isCancelled = false) => {
+    if (anyWorkDispatched) return base;
+    const bootstrapRecovery = { kind: 'bootstrap', providerWorkStarted: false };
+    return {
+      ...base,
+      executionRecovery: base.executionRecovery || bootstrapRecovery,
+      resultJson: {
+        ...(base.resultJson || {}),
+        executionRecovery: base.resultJson?.executionRecovery || bootstrapRecovery,
+        ...(isCancelled
+          ? { executionCancellation: base.resultJson?.executionCancellation || { state: 'acknowledged', forced: false } }
+          : {}),
+      },
+    };
+  };
   const abortedExit = async (message = 'Run cancelled before next queued event', extra = {}) => {
     await log(`[a2a] ${message}`);
     try {
@@ -171,12 +199,12 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     } catch {
       // Lock release is best-effort on abort; unexpired lease expires naturally if nothing is claimed.
     }
-    return {
+    return withBootstrapIfIdle({
       exitCode: 1, signal: null, timedOut: false, cancelled: true,
       summary: '', errorMessage: message,
       ...extra,
       ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}),
-    };
+    }, true);
   };
 
   while (true) {
@@ -208,7 +236,10 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       if (failureResult) {
         // Atomically release only if all remaining pending work is excluded.
         const released = await journal({ op: 'abandon', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
-        if (released) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
+        if (released) {
+          const settledFailure = withBootstrapIfIdle(failureResult, Boolean(ctx.signal?.aborted || failureResult?.cancelled));
+          return lastSessionParams ? { ...settledFailure, sessionParams: lastSessionParams } : settledFailure;
+        }
         if (ended.claimed > 0) return await reconcile('Claimed events remain unresolved; issue lock retained');
         continue;
       }
@@ -217,7 +248,10 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       return await reconcile('Claimed events remain unresolved; issue lock retained');
     }
     let dispatched = false;
-    const onDispatch = () => { dispatched = true; };
+    const onDispatch = () => {
+      dispatched = true;
+      anyWorkDispatched = true;
+    };
     let res;
     if (next.kind === 'assignment') {
       try {
@@ -226,6 +260,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
         res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
       }
       if (res?.exitCode === 0) {
+        anyWorkDispatched = true;
         if (!await journal({ op: 'complete_assignment', ...args, prefix, token: next.token, session: config.sessionStrategy === 'issue' ? (res.sessionParams || null) : null })) throw new Error('Assignment claim could not be completed');
         lastResult = res;
         lastSessionParams = res.sessionParams || lastSessionParams;
@@ -268,6 +303,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       res = { exitCode: 1, signal: null, timedOut: false, errorMessage: err instanceof Error ? err.message : String(err) };
     }
     if (res?.exitCode === 0) {
+      anyWorkDispatched = true;
       if (!await journal({ op: 'complete_comment', ...args, key: [...prefix, id], token: next.token, session: config.sessionStrategy === 'issue' ? (res.sessionParams || null) : null })) throw new Error('Comment claim could not be completed');
       lastResult = res;
       lastSessionParams = res.sessionParams || lastSessionParams;
@@ -297,7 +333,10 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       ...(res?.cancelled ? { cancelled: true, cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
     });
   }
-  if (failureResult) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
+  if (failureResult) {
+    const settledFailure = withBootstrapIfIdle(failureResult, Boolean(ctx.signal?.aborted || failureResult?.cancelled));
+    return lastSessionParams ? { ...settledFailure, sessionParams: lastSessionParams } : settledFailure;
+  }
   if (finalResult) return lastSessionParams ? { ...finalResult, sessionParams: lastSessionParams } : finalResult;
   const result = lastResult || { exitCode: 0, signal: null, timedOut: false, summary: '', errorMessage: null };
   return lastSessionParams ? { ...result, sessionParams: lastSessionParams } : result;

@@ -303,14 +303,6 @@ export function getConfigSchema() {
         hint: 'Optional JSON object of additional non-secret HTTP headers sent to the A2A agent.',
       },
       {
-        key: 'commentJournalPath', label: 'Comment journal absolute path (opt-in)', type: 'text', group: 'Advanced',
-        hint: 'Single-host local SQLite file shared by every adapter process. Requires an explicit cutover timestamp and Python 3.'
-      },
-      {
-        key: 'commentCutover', label: 'Comment journal cutover (ISO 8601 with timezone)', type: 'text', group: 'Advanced',
-        hint: 'Immutable per journal. Coordinate the deployment before selecting this time; older or ambiguous events require reconciliation.'
-      },
-      {
         key: 'receiptTexts',
         label: 'Ignored Receipt Texts (one per line)',
         type: 'textarea',
@@ -1290,12 +1282,26 @@ export function createA2AAdapter({
                   : 'Transport or execution error';
 
         await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason, ...(cancelled ? { cancelled: true, cancelConfirmed } : {}) })}`, 'stderr');
+        const bootstrapRecovery = !dispatched
+          ? { kind: 'bootstrap', providerWorkStarted: false }
+          : null;
+        const cancelMeta = cancelled && (!dispatched || cancelConfirmed)
+          ? { state: 'acknowledged', forced: false }
+          : null;
         return makeResult(1, cancelled ? '' : 'A2A execution failed', {
           timedOut,
           ...(cancelled ? { cancelled: true, cancelConfirmed } : {}),
           errorMessage: `${reason}${dispatched ? ` (request was dispatched to A2A peer${cancelDetail})` : ''}`,
           errorCode: err instanceof A2ABoundaryError ? err.code : undefined,
-          ...(!dispatched ? { executionRecovery: { kind: 'bootstrap', providerWorkStarted: false } } : {}),
+          ...(bootstrapRecovery ? { executionRecovery: bootstrapRecovery } : {}),
+          ...((bootstrapRecovery || cancelMeta)
+            ? {
+                resultJson: {
+                  ...(bootstrapRecovery ? { executionRecovery: bootstrapRecovery } : {}),
+                  ...(cancelMeta ? { executionCancellation: cancelMeta } : {}),
+                },
+              }
+            : {}),
         });
       } finally {
         if (ctx.signal && cancelListener) {
