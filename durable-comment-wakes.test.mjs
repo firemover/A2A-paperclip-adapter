@@ -458,9 +458,47 @@ test('pre-dispatch abort stops durable drain, returns event to pending, and rele
     assert.equal(res.exitCode, 1);
     assert.equal(res.cancelled, true);
     assert.equal(res.summary, '');
+    assert.deepEqual(res.executionRecovery, { kind: 'bootstrap', providerWorkStarted: false });
+    assert.deepEqual(res.resultJson?.executionRecovery, { kind: 'bootstrap', providerWorkStarted: false });
+    assert.deepEqual(res.resultJson?.executionCancellation, { state: 'acknowledged', forced: false });
     assert.deepEqual(sqliteQuery(path, 'SELECT token FROM issue_locks'), []);
     const states = sqliteQuery(path, 'SELECT comment, state FROM comments ORDER BY comment');
     assert.deepEqual(states, [['first', 'pending'], ['second', 'pending']]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('mid-batch pre-dispatch abort after first event completed omits providerWorkStarted=false', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-abort-mid-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    const controller = new AbortController();
+    h.args.ctx.signal = controller.signal;
+    h.comments.push(
+      { id: 'first', body: 'one', createdAt: cutover },
+      { id: 'second', body: 'two', createdAt: '2099-01-02T00:00:00.000Z' },
+    );
+    h.args.ctx.context.wakeCommentIds = ['first', 'second'];
+    const seen = [];
+    h.args.executeOne = async (id, _comment, _session, onDispatch) => {
+      seen.push(id);
+      if (id === 'first') {
+        onDispatch();
+        return { exitCode: 0 };
+      }
+      controller.abort();
+      return { exitCode: 1, cancelled: true, summary: '', errorMessage: 'Paperclip cancelled the run' };
+    };
+    const res = await processDurableComments(h.args);
+    assert.deepEqual(seen, ['first', 'second']);
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.cancelled, true);
+    assert.equal(res.summary, '');
+    assert.equal(res.executionRecovery, undefined);
+    assert.equal(res.resultJson?.executionRecovery, undefined);
+    assert.deepEqual(sqliteQuery(path, 'SELECT token FROM issue_locks'), []);
+    const states = sqliteQuery(path, 'SELECT comment, state FROM comments ORDER BY comment');
+    assert.deepEqual(states, [['first', 'completed'], ['second', 'pending']]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

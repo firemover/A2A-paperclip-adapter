@@ -1287,4 +1287,26 @@ test('aborting a dispatched active A2A task awaits cancelTask and returns quiet 
   assert.equal(r.cancelConfirmed, true);
   assert.match(r.errorMessage, /cancel confirmed/);
   assert.ok(f.logs.some(l => l.chunk.includes('Peer cancellation confirmed')));
+  assert.deepEqual(r.resultJson?.executionCancellation, { state: 'acknowledged', forced: false });
+  assert.equal(r.executionRecovery, undefined);
+});
+
+test('getConfigSchema has strictly unique field keys and pre-dispatch abort reports bootstrap recovery', async () => {
+  const schema = getConfigSchema();
+  const keys = schema.fields.map(f => f.key);
+  assert.equal(keys.length, new Set(keys).size, `duplicate schema keys found: ${keys.join(', ')}`);
+
+  const f = makeFixture({
+    cardHook: async () => {
+      f.controller.abort();
+      throw new Error('aborted during card discovery');
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.cancelled, true);
+  assert.equal(r.summary, '');
+  assert.deepEqual(r.executionRecovery, { kind: 'bootstrap', providerWorkStarted: false });
+  assert.deepEqual(r.resultJson?.executionRecovery, { kind: 'bootstrap', providerWorkStarted: false });
+  assert.deepEqual(r.resultJson?.executionCancellation, { state: 'acknowledged', forced: false });
 });
