@@ -1243,3 +1243,48 @@ test('coalesced multi-author comment wake includes ordered comment_authors and n
   assert.match(sentPrompt, /\[User:Alexander Chukreev \(id:user-alex\)\] First from Alex/);
   assert.match(sentPrompt, /\[Agent:ReviewerBot \(id:00000000-0000-4000-8000-000000000003\)\] Second from ReviewerBot/);
 });
+
+test('aborting a dispatched active A2A task awaits cancelTask and returns quiet cancelled result', async () => {
+  let cancelFinished = false;
+  let cancelCalled = false;
+  const f = makeFixture({
+    config: { transportMode: 'polling', pollIntervalMs: 100 },
+    a2aHandler: async (rpc) => {
+      if (rpc.method === 'message/send') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: { id: 'task-cancel-1', contextId: 'ctx-cancel-1', status: { state: 'working' } },
+        });
+      }
+      if (rpc.method === 'tasks/get') {
+        f.controller.abort();
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: { id: 'task-cancel-1', contextId: 'ctx-cancel-1', status: { state: 'working' } },
+        });
+      }
+      if (rpc.method === 'tasks/cancel') {
+        cancelCalled = true;
+        await new Promise(resolve => setTimeout(resolve, 25));
+        cancelFinished = true;
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: { id: 'task-cancel-1', contextId: 'ctx-cancel-1', status: { state: 'canceled' } },
+        });
+      }
+      throw new Error(`Unexpected RPC ${rpc.method}`);
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(cancelCalled, true);
+  assert.equal(cancelFinished, true, 'adapter must await cancelTask before returning');
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.summary, '');
+  assert.equal(r.cancelled, true);
+  assert.equal(r.cancelConfirmed, true);
+  assert.match(r.errorMessage, /cancel confirmed/);
+  assert.ok(f.logs.some(l => l.chunk.includes('Peer cancellation confirmed')));
+});

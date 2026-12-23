@@ -434,3 +434,60 @@ test('configured comment lease below the wake timeout is raised to timeout + 60'
     assert.ok(expires - Date.now() > 1700 * 1000, 'lease was not raised above timeout');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('pre-dispatch abort stops durable drain, returns event to pending, and releases lock quietly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-abort-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    const controller = new AbortController();
+    h.args.ctx.signal = controller.signal;
+    h.comments.push(
+      { id: 'first', body: 'one', createdAt: cutover },
+      { id: 'second', body: 'two', createdAt: '2099-01-02T00:00:00.000Z' },
+    );
+    h.args.ctx.context.wakeCommentIds = ['first', 'second'];
+    const seen = [];
+    h.args.executeOne = async id => {
+      seen.push(id);
+      controller.abort();
+      return { exitCode: 1, cancelled: true, summary: '', errorMessage: 'Paperclip cancelled the run' };
+    };
+    const res = await processDurableComments(h.args);
+    assert.deepEqual(seen, ['first']);
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.cancelled, true);
+    assert.equal(res.summary, '');
+    assert.deepEqual(sqliteQuery(path, 'SELECT token FROM issue_locks'), []);
+    const states = sqliteQuery(path, 'SELECT comment, state FROM comments ORDER BY comment');
+    assert.deepEqual(states, [['first', 'pending'], ['second', 'pending']]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('dispatched abort keeps claim for reconciliation while returning empty summary and logging details', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-abort-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    const controller = new AbortController();
+    h.args.ctx.signal = controller.signal;
+    const logs = [];
+    h.args.log = async line => { logs.push(line); };
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover });
+    h.args.ctx.context.commentId = 'first';
+    h.args.executeOne = async (_id, _comment, _session, onDispatch) => {
+      onDispatch();
+      controller.abort();
+      return { exitCode: 1, cancelled: true, cancelConfirmed: true, summary: '', errorMessage: 'Paperclip cancelled the run' };
+    };
+    const res = await processDurableComments(h.args);
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.summary, '');
+    assert.equal(res.cancelled, true);
+    assert.equal(res.cancelConfirmed, true);
+    assert.match(res.errorMessage, /dispatched to A2A peer/);
+    assert.ok(logs.some(l => l.includes('requires reconciliation')));
+    assert.equal(sqliteQuery(path, "SELECT state FROM comments WHERE comment='first'")[0][0], 'claimed');
+    assert.equal(sqliteQuery(path, 'SELECT COUNT(*) FROM issue_locks')[0][0], 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

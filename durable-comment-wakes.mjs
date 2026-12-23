@@ -151,16 +151,41 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   let failureResult = null;
   const excludedIds = [];
   let excludeAssignment = false;
-  const reconcile = (message) => ({
-    exitCode: 1, signal: null, timedOut: false,
-    summary: 'Comment wake requires reconciliation', errorMessage: message,
-    ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}),
-  });
+  const reconcile = async (message, extra = {}) => {
+    await log(`[a2a] Comment wake requires reconciliation: ${message}`, 'stderr');
+    return {
+      exitCode: 1, signal: null, timedOut: false,
+      // Keep summary empty so Paperclip's legacy_adapter_summary_compatibility
+      // does not post noisy reconciliation comments into the issue thread.
+      summary: '', errorMessage: message,
+      ...extra,
+      ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}),
+    };
+  };
+  const abortedExit = async (message = 'Run cancelled before next queued event', extra = {}) => {
+    await log(`[a2a] ${message}`);
+    try {
+      // Release this worker's lock only when no event is claimed; pending items
+      // remain safely queued for the next wake without waiting for lease expiry.
+      await journal({ op: 'operator_unlock', ...args, prefix, expectedToken: lock });
+    } catch {
+      // Lock release is best-effort on abort; unexpired lease expires naturally if nothing is claimed.
+    }
+    return {
+      exitCode: 1, signal: null, timedOut: false, cancelled: true,
+      summary: '', errorMessage: message,
+      ...extra,
+      ...(lastSessionParams ? { sessionParams: lastSessionParams } : {}),
+    };
+  };
 
   while (true) {
+    if (ctx.signal?.aborted) {
+      return await abortedExit('Run cancelled before next queued event');
+    }
     if (!await journal({ op: 'renew_lock', ...args, prefix, token: lock, leaseSec })) {
       await log('[a2a] Issue lock was lost or expired before the next claim');
-      return reconcile('Issue lock was lost or expired during wake processing; delivery is not assured');
+      return await reconcile('Issue lock was lost or expired during wake processing; delivery is not assured');
     }
     const next = await journal({ op: 'claim_next', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
     if (!next) {
@@ -184,12 +209,12 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
         // Atomically release only if all remaining pending work is excluded.
         const released = await journal({ op: 'abandon', ...args, prefix, token: lock, exclude: excludedIds, excludeAssignment });
         if (released) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
-        if (ended.claimed > 0) return reconcile('Claimed events remain unresolved; issue lock retained');
+        if (ended.claimed > 0) return await reconcile('Claimed events remain unresolved; issue lock retained');
         continue;
       }
       if (ended.pending > 0) continue;
       await log(`[a2a] Issue has ${ended.claimed} claimed event(s) requiring reconciliation`);
-      return reconcile('Claimed events remain unresolved; issue lock retained');
+      return await reconcile('Claimed events remain unresolved; issue lock retained');
     }
     let dispatched = false;
     const onDispatch = () => { dispatched = true; };
@@ -218,10 +243,17 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
         // Keep draining other pending events; this request is retried by a later wake.
         await journal({ op: 'release_assignment', ...args, prefix, token: next.token, maxAttempts });
         excludeAssignment = true;
+        if (ctx.signal?.aborted || res?.cancelled) {
+          return await abortedExit(res?.errorMessage || 'Assignment run cancelled before dispatch', {
+            ...(res?.cancelConfirmed !== undefined ? { cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
+          });
+        }
         failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Assignment execution failed' };
         continue;
       }
-      return reconcile(`${res?.errorMessage || 'Assignment execution failed'} (request was dispatched to A2A peer)`);
+      return await reconcile(`${res?.errorMessage || 'Assignment execution failed'} (request was dispatched to A2A peer)`, {
+        ...(res?.cancelled ? { cancelled: true, cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
+      });
     }
     const id = next.id;
     const comment = { id, body: typeof next.body === 'string' ? next.body : null, authorAgentId: next.author ?? null };
@@ -253,10 +285,17 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
     if (!dispatched) {
       await journal({ op: 'release_comment', ...args, key: [...prefix, id], token: next.token, maxAttempts });
       excludedIds.push(id);
+      if (ctx.signal?.aborted || res?.cancelled) {
+        return await abortedExit(res?.errorMessage || 'Comment run cancelled before dispatch', {
+          ...(res?.cancelConfirmed !== undefined ? { cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
+        });
+      }
       failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Comment execution failed' };
       continue;
     }
-    return reconcile(`${res?.errorMessage || 'Comment execution failed'} (request was dispatched to A2A peer)`);
+    return await reconcile(`${res?.errorMessage || 'Comment execution failed'} (request was dispatched to A2A peer)`, {
+      ...(res?.cancelled ? { cancelled: true, cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
+    });
   }
   if (failureResult) return lastSessionParams ? { ...failureResult, sessionParams: lastSessionParams } : failureResult;
   if (finalResult) return lastSessionParams ? { ...finalResult, sessionParams: lastSessionParams } : finalResult;
