@@ -96,6 +96,14 @@ function makeFixture({
     if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}/work-products`) {
       return opts.method === 'POST' ? Response.json({ id: 'wp-1', ...JSON.parse(opts.body) }) : Response.json([]);
     }
+    if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/user-directory`) {
+      return Response.json({
+        users: [
+          { principalId: 'user-alex', status: 'active', membershipRole: 'owner', user: { id: 'user-alex', name: 'Alex Operator', email: 'alex@example.com' } },
+          { principalId: 'user-rev', status: 'active', membershipRole: 'member', user: { id: 'user-rev', name: 'Reviewer', email: 'rev@example.com' } },
+        ],
+      });
+    }
     if (urlStr === `http://127.0.0.1:3100/api/companies/${COMPANY_ID}/agents`) {
       if (agentsHook) { const hooked = await agentsHook(); if (hooked) return hooked; }
       return Response.json([
@@ -1137,4 +1145,101 @@ test('normalizeAdapterConfig preserves durable wake tuning options and floors co
   const defaults = normalizeAdapterConfig({ endpoint: ENDPOINT });
   assert.equal(defaults.commentLeaseSec, undefined);
   assert.equal(defaults.commentMaxAttempts, undefined);
+});
+
+test('delivers distinct issue_creator and comment_author attribution on follow-up turns and metadata', async () => {
+  let sentPrompt = '';
+  let sentMeta = null;
+  const f = makeFixture({
+    issue: {
+      id: ISSUE_ID,
+      companyId: COMPANY_ID,
+      identifier: 'CON-18',
+      title: 'Connector verification',
+      description: 'Initial brief',
+      status: 'in_progress',
+      assigneeAgentId: AGENT_ID,
+      createdByUserId: 'user-alex',
+      createdByAgentId: null,
+    },
+    runtime: {
+      sessionId: 'ctx-18',
+      sessionParams: { contextId: 'ctx-18', issueId: ISSUE_ID, endpoint: ENDPOINT, strategy: 'issue' },
+      sessionDisplayId: 'ctx-18',
+      taskKey: null,
+    },
+    context: {
+      wakeReason: 'issue_commented',
+      issueId: ISSUE_ID,
+      commentId: 'c-follow',
+      wakeCommentId: 'c-follow',
+      wakeCommentIds: ['c-follow'],
+    },
+    comments: [
+      { id: 'c-follow', authorType: 'user', authorUserId: 'user-rev', authorAgentId: null, body: 'Please double-check the sender.' },
+    ],
+    a2aHandler: (rpc) => {
+      sentPrompt = rpc.params.message.parts[0].text;
+      sentMeta = rpc.params.message.metadata?.paperclip;
+      return Response.json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { kind: 'message', role: 'agent', contextId: 'ctx-18', parts: [{ kind: 'text', text: 'Saw both authors.' }] },
+      });
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.match(sentPrompt, /## Source Attribution \(Paperclip\)/);
+  assert.match(sentPrompt, /"issue": "CON-18"/);
+  assert.deepEqual(sentMeta.attribution.issue_creator, { type: 'user', id: 'user-alex', name: 'Alex Operator', role: 'owner' });
+  assert.deepEqual(sentMeta.attribution.comment_author, { type: 'user', id: 'user-rev', name: 'Reviewer', role: 'member' });
+  assert.equal(sentMeta.attribution.comment_id, 'c-follow');
+  assert.equal(sentMeta.attribution.issue_title, 'Connector verification');
+  assert.doesNotMatch(JSON.stringify(sentMeta.attribution), /@example\.com/);
+});
+
+test('coalesced multi-author comment wake includes ordered comment_authors and named discussion history', async () => {
+  let sentPrompt = '';
+  let sentMeta = null;
+  const f = makeFixture({
+    issue: {
+      id: ISSUE_ID,
+      companyId: COMPANY_ID,
+      identifier: 'CON-19',
+      title: 'Multi-author thread',
+      description: 'Brief',
+      status: 'in_progress',
+      assigneeAgentId: AGENT_ID,
+      createdByUserId: 'user-alex',
+    },
+    context: {
+      wakeReason: 'issue_commented',
+      issueId: ISSUE_ID,
+      commentId: 'c2',
+      wakeCommentIds: ['c1', 'c2'],
+    },
+    comments: [
+      { id: 'c1', authorType: 'user', authorUserId: 'user-alex', body: 'First from Alex' },
+      { id: 'c2', authorType: 'agent', authorAgentId: OTHER_AGENT_ID, body: 'Second from ReviewerBot' },
+    ],
+    a2aHandler: (rpc) => {
+      sentPrompt = rpc.params.message.parts[0].text;
+      sentMeta = rpc.params.message.metadata?.paperclip;
+      return Response.json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Acknowledged both.' }] },
+      });
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(sentMeta.attribution.comment_authors.length, 2);
+  assert.equal(sentMeta.attribution.comment_authors[0].author.id, 'user-alex');
+  assert.equal(sentMeta.attribution.comment_authors[0].author.name, 'Alex Operator');
+  assert.equal(sentMeta.attribution.comment_authors[1].author.id, OTHER_AGENT_ID);
+  assert.equal(sentMeta.attribution.comment_authors[1].author.name, 'ReviewerBot');
+  assert.match(sentPrompt, /\[User:Alex Operator \(id:user-alex\)\] First from Alex/);
+  assert.match(sentPrompt, /\[Agent:ReviewerBot \(id:00000000-0000-4000-8000-000000000003\)\] Second from ReviewerBot/);
 });

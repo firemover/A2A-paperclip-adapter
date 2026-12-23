@@ -79,6 +79,74 @@ async function safeGet(paperclipRequest, path) {
   }
 }
 
+export function resolveActor({ userId = null, agentId = null, authorType = null, onBehalfOfUserId = null, users = [], team = [] } = {}) {
+  const uid = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  const aid = typeof agentId === 'string' && agentId.trim() ? agentId.trim() : null;
+  const obo = typeof onBehalfOfUserId === 'string' && onBehalfOfUserId.trim() ? onBehalfOfUserId.trim() : null;
+
+  if (uid) {
+    const u = users.find(x => x?.id === uid);
+    return {
+      type: 'user',
+      id: uid,
+      name: u?.name || null,
+      ...(u?.role ? { role: u.role } : {}),
+    };
+  }
+  if (aid) {
+    const a = team.find(x => x?.id === aid);
+    return {
+      type: 'agent',
+      id: aid,
+      name: a?.name || null,
+      ...(obo ? { onBehalfOfUserId: obo } : {}),
+    };
+  }
+  if (authorType === 'system') {
+    return { type: 'system', id: null, name: 'system' };
+  }
+  return null;
+}
+
+export function buildSourceAttribution({ issue = null, triggerComments = [], users = [], team = [] } = {}) {
+  if (!issue && (!Array.isArray(triggerComments) || triggerComments.length === 0)) return null;
+  const issueCreator = issue
+    ? resolveActor({
+        userId: issue.createdByUserId,
+        agentId: issue.createdByAgentId,
+        users,
+        team,
+      })
+    : null;
+  const commentEntries = Array.isArray(triggerComments)
+    ? triggerComments.filter(Boolean).map(c => ({
+        comment_id: c.id || null,
+        author: resolveActor({
+          userId: c.authorUserId,
+          agentId: c.authorAgentId,
+          authorType: c.authorType,
+          onBehalfOfUserId: c.onBehalfOfUserId,
+          users,
+          team,
+        }),
+      }))
+    : [];
+  const primaryComment = commentEntries.at(-1) || null;
+  return {
+    issue: issue?.identifier || issue?.id || null,
+    issue_id: issue?.id || null,
+    issue_title: issue?.title || null,
+    issue_creator: issueCreator,
+    ...(primaryComment
+      ? {
+          comment_id: primaryComment.comment_id,
+          comment_author: primaryComment.author,
+        }
+      : {}),
+    ...(commentEntries.length > 1 ? { comment_authors: commentEntries } : {}),
+  };
+}
+
 export async function gatherPaperclipContext({
   paperclipRequest,
   companyId,
@@ -93,6 +161,7 @@ export async function gatherPaperclipContext({
     documents: [],
     workProducts: [],
     team: [],
+    users: [],
     projects: [],
     goals: [],
     assignedIssues: [],
@@ -106,6 +175,28 @@ export async function gatherPaperclipContext({
       }),
       safeGet(paperclipRequest, `/issues/${issue.id}/work-products`).then(wp => {
         if (Array.isArray(wp)) ctx.workProducts = wp;
+      }),
+    );
+  }
+
+  if (companyId) {
+    tasks.push(
+      safeGet(paperclipRequest, `/companies/${companyId}/user-directory`).then(res => {
+        const list = Array.isArray(res?.users) ? res.users : Array.isArray(res) ? res : null;
+        if (list) {
+          ctx.users = list
+            .map(entry => {
+              const u = entry?.user || entry;
+              const id = u?.id || entry?.principalId;
+              if (!id) return null;
+              return {
+                id: String(id),
+                name: typeof u?.name === 'string' && u.name.trim() ? u.name.trim() : null,
+                role: typeof entry?.membershipRole === 'string' ? entry.membershipRole : null,
+              };
+            })
+            .filter(Boolean);
+        }
       }),
     );
   }
@@ -142,6 +233,7 @@ export function buildPaperclipMetadata({
   ctx,
   enriched,
   skills,
+  attribution = null,
 }) {
   const meta = {
     source: 'paperclip',
@@ -151,6 +243,7 @@ export function buildPaperclipMetadata({
     agentId: ctx.agent?.id || null,
     agentName: ctx.agent?.name || null,
     wakeReason: ctx.context?.wakeReason || 'manual',
+    ...(attribution ? { attribution } : {}),
     issue: enriched.issue
       ? {
           id: enriched.issue.id,
@@ -161,6 +254,8 @@ export function buildPaperclipMetadata({
           parentId: enriched.issue.parentId || null,
           projectId: enriched.issue.projectId || null,
           goalId: enriched.issue.goalId || null,
+          createdByUserId: enriched.issue.createdByUserId || null,
+          createdByAgentId: enriched.issue.createdByAgentId || null,
         }
       : null,
     team: enriched.team.map(a => ({ id: a.id, name: a.name, role: a.role, status: a.status })),
@@ -195,8 +290,13 @@ export function formatContextBlock({
   instructionsBundle,
   skills,
   hasExistingContext,
+  attribution = null,
 }) {
   const sections = [];
+
+  if (attribution) {
+    sections.push(`## Source Attribution (Paperclip)\n\`\`\`json\n${JSON.stringify(attribution, null, 2)}\n\`\`\``);
+  }
 
   if (!hasExistingContext && instructionsBundle) {
     sections.push(`## Agent Instructions (AGENTS.md)\n${instructionsBundle}`);
@@ -236,12 +336,24 @@ export function formatContextBlock({
   }
 
   if (enriched.comments.length > 0 && !hasExistingContext) {
-    const agentMap = new Map(enriched.team.map(a => [a.id, a.name]));
     const recent = enriched.comments.slice(-MAX_COMMENTS_IN_CONTEXT);
     const formatted = recent.map(c => {
-      const author = c.authorAgentId
-        ? `Agent:${agentMap.get(c.authorAgentId) || c.authorAgentId}`
-        : 'User';
+      const actor = resolveActor({
+        userId: c.authorUserId,
+        agentId: c.authorAgentId,
+        authorType: c.authorType,
+        onBehalfOfUserId: c.onBehalfOfUserId,
+        users: enriched.users || [],
+        team: enriched.team || [],
+      });
+      let author = 'User';
+      if (actor?.type === 'agent') {
+        author = `Agent:${actor.name || actor.id} (id:${actor.id})`;
+      } else if (actor?.type === 'user') {
+        author = `User:${actor.name || actor.id} (id:${actor.id})`;
+      } else if (actor?.type === 'system') {
+        author = 'System';
+      }
       const body = String(c.body || '').replace(/<!--\s*a2a-run:[^>]+-->/g, '').trim().slice(0, MAX_COMMENT_CHARS);
       return `- [${author}] ${body}`;
     });
