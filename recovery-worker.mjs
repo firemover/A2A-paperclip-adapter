@@ -15,15 +15,27 @@ export function validateConfig(c) {
   return { ...c, apiUrl: url.href.replace(/\/$/, '') };
 }
 
-export function queryJournal(input, python = 'python3') {
+function pythonCommand(explicit) {
+  const raw = explicit ?? process.env.PAPERCLIP_A2A_PYTHON ?? 'python3';
+  return String(raw).trim() || 'python3';
+}
+
+export function queryJournal(input, python) {
   return new Promise((resolve, reject) => {
-    const child = spawn(python, ['-B', journalScript], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const py = pythonCommand(python);
+    const child = spawn(py, ['-B', journalScript], { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', x => { out += x; });
     child.stderr.on('data', x => { err += x; });
-    child.on('error', reject);
+    child.on('error', error => {
+      if (error?.code === 'ENOENT') {
+        reject(new Error(`Comment journal requires Python 3 ("${py}" not found in PATH)`));
+      } else {
+        reject(error);
+      }
+    });
     child.on('close', code => {
-      if (code !== 0) return reject(new Error(`journal failed: ${err.slice(-500)}`));
+      if (code !== 0) return reject(new Error(`journal failed: ${err.slice(-500) || `exit code ${code}`}`));
       try { resolve(JSON.parse(out)); } catch { reject(new Error('Invalid journal response')); }
     });
     child.stdin.on('error', () => {});

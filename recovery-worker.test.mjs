@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scanOnce, validateConfig } from './recovery-worker.mjs';
+import { queryJournal, scanOnce, validateConfig } from './recovery-worker.mjs';
 
 const config = { apiUrl: 'http://127.0.0.1:3100/api', company: 'co', agent: 'ag', path: '/tmp/test.db', cutover: '2026-01-01T00:00:00Z', tokenFile: '/tmp/credential' };
 
@@ -25,4 +25,18 @@ test('failures are bounded and unrelated issues are still attempted', async () =
 test('rejects unsafe cleartext and unexpected tenant prefixes', async () => {
   assert.throws(() => validateConfig({ ...config, apiUrl:'http://example.com/api' }), /loopback/);
   await assert.rejects(() => scanOnce(config, { journal: async () => [['other','ag','issue']] }), /Invalid recovery prefix/);
+});
+
+test('queryJournal honors PAPERCLIP_A2A_PYTHON and reports a clear error when missing', async () => {
+  const prev = process.env.PAPERCLIP_A2A_PYTHON;
+  process.env.PAPERCLIP_A2A_PYTHON = 'nonexistent-python-for-a2a-test-999';
+  try {
+    await assert.rejects(
+      () => queryJournal({ op: 'list_open', path: '/tmp/x.db', cutover: '2026-01-01T00:00:00Z' }),
+      /Python 3.*nonexistent-python-for-a2a-test-999/,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_A2A_PYTHON;
+    else process.env.PAPERCLIP_A2A_PYTHON = prev;
+  }
 });
