@@ -1108,3 +1108,33 @@ test('current request preserves ordered batch when scalar repeats its last item'
   const current = text.split('## Current Request').at(-1);
   assert.match(current, /ORDER_FIRST[\s\S]*ORDER_SECOND/);
 });
+
+test('normalizeAdapterConfig preserves durable wake tuning options and floors commentLeaseSec', () => {
+  const schema = getConfigSchema();
+  assert.ok(schema.fields.some(f => f.key === 'commentLeaseSec'));
+  assert.ok(schema.fields.some(f => f.key === 'commentMaxAttempts'));
+
+  const raised = normalizeAdapterConfig({
+    endpoint: ENDPOINT,
+    timeoutSec: 600,
+    commentLeaseSec: 120,
+    commentMaxAttempts: 5,
+    commentLockWaitSteps: 0,
+    commentLockPollMs: '500',
+  });
+  assert.equal(raised.commentLeaseSec, 660);
+  assert.equal(raised.commentMaxAttempts, 5);
+  assert.equal(raised.commentLockWaitSteps, 0);
+  assert.equal(raised.commentLockPollMs, 500);
+
+  const larger = normalizeAdapterConfig({
+    endpoint: ENDPOINT,
+    timeoutSec: 600,
+    commentLeaseSec: 900,
+  });
+  assert.equal(larger.commentLeaseSec, 900);
+
+  const defaults = normalizeAdapterConfig({ endpoint: ENDPOINT });
+  assert.equal(defaults.commentLeaseSec, undefined);
+  assert.equal(defaults.commentMaxAttempts, undefined);
+});

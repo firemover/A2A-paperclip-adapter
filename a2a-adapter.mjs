@@ -68,6 +68,13 @@ function readPositiveNumber(value, fallback, { min = 1, max = Number.MAX_SAFE_IN
   return Math.min(n, max);
 }
 
+function readOptionalInt(value, { min = 1 } = {}) {
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return undefined;
+  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isInteger(n) || n < min) return undefined;
+  return n;
+}
+
 function parseListField(value) {
   if (Array.isArray(value)) {
     return value.map(x => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
@@ -330,6 +337,20 @@ export function getConfigSchema() {
         group: 'Advanced',
         hint: 'Explicit ISO 8601 timestamp with timezone matching the initialized journal cutover (e.g. 2026-12-22T00:00:00Z).',
       },
+      {
+        key: 'commentLeaseSec',
+        label: 'Durable Comment Lease (seconds, optional)',
+        type: 'number',
+        group: 'Advanced',
+        hint: 'Issue lock lease duration. Automatically raised to at least max(300, timeoutSec + 60).',
+      },
+      {
+        key: 'commentMaxAttempts',
+        label: 'Durable Comment Max Attempts (optional)',
+        type: 'number',
+        group: 'Advanced',
+        hint: 'Pre-dispatch retry limit per queued comment/assignment before quarantine (default: 3).',
+      },
     ],
   };
 }
@@ -401,6 +422,13 @@ export function normalizeAdapterConfig(rawConfig = {}) {
   const neutralizeMentions = readBool(cfg.neutralizeMentions, true);
   const commentJournalPath = readString(cfg.commentJournalPath) || '';
   const commentCutover = readString(cfg.commentCutover) || '';
+  const rawCommentLeaseSec = readOptionalInt(cfg.commentLeaseSec, { min: 1 });
+  const commentLeaseSec = rawCommentLeaseSec !== undefined
+    ? Math.max(300, timeoutSec + 60, rawCommentLeaseSec)
+    : undefined;
+  const commentMaxAttempts = readOptionalInt(cfg.commentMaxAttempts, { min: 1 });
+  const commentLockWaitSteps = readOptionalInt(cfg.commentLockWaitSteps, { min: 0 });
+  const commentLockPollMs = readOptionalInt(cfg.commentLockPollMs, { min: 1 });
   if ((commentJournalPath || commentCutover) && (!isAbsolute(commentJournalPath) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(commentCutover) || !Number.isFinite(Date.parse(commentCutover)))) {
     throw new A2ABoundaryError('Comment journal requires an absolute path and an explicit ISO 8601 cutover with timezone', 'INVALID_CONFIG');
   }
@@ -436,6 +464,10 @@ export function normalizeAdapterConfig(rawConfig = {}) {
     neutralizeMentions,
     commentJournalPath,
     commentCutover,
+    ...(commentLeaseSec !== undefined ? { commentLeaseSec } : {}),
+    ...(commentMaxAttempts !== undefined ? { commentMaxAttempts } : {}),
+    ...(commentLockWaitSteps !== undefined ? { commentLockWaitSteps } : {}),
+    ...(commentLockPollMs !== undefined ? { commentLockPollMs } : {}),
     allowInsecureRemoteHttp,
     paperclipApiUrl,
     receiptTexts: parseListField(cfg.receiptTexts),
