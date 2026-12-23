@@ -809,6 +809,7 @@ export function createA2AAdapter({
       let activeTaskId = null;
       let dispatched = false;
       let cancelListener = null;
+      let cancelPromise = null;
 
       try {
         if (typeof ctx.onCancellationReady === 'function') {
@@ -1059,8 +1060,8 @@ export function createA2AAdapter({
 
         if (ctx.signal) {
           cancelListener = () => {
-            if (activeTaskId) {
-              void client.cancelTask(activeTaskId);
+            if (activeTaskId && !cancelPromise) {
+              cancelPromise = client.cancelTask(activeTaskId);
             }
           };
           ctx.signal.addEventListener('abort', cancelListener, { once: true });
@@ -1255,11 +1256,28 @@ export function createA2AAdapter({
           },
         );
       } catch (err) {
-        if (ctx.signal?.aborted && activeTaskId) {
-          // Best-effort cancellation already triggered by abort listener
-        }
         const timedOut = err?.name === 'TimeoutError';
         const cancelled = Boolean(ctx.signal?.aborted);
+        let cancelConfirmed = false;
+        if (cancelled && activeTaskId) {
+          if (!cancelPromise) {
+            // Best-effort cancel if abort fired before listener attached or task arrived late
+            const cancelClient = createA2AClient({
+              endpoint: config.endpoint,
+              authHeaders: config.authHeaders,
+              protocolFamily: config.protocolMode === 'a2a-1.0' ? '1.0' : '0.3',
+              fetcher,
+              delay,
+              runId: ctx.runId || 'run',
+            });
+            cancelPromise = cancelClient.cancelTask(activeTaskId);
+          }
+          cancelConfirmed = Boolean(await cancelPromise);
+          await log(`[a2a] Peer cancellation ${cancelConfirmed ? 'confirmed' : 'not confirmed'} for task ${activeTaskId}`);
+        }
+        const cancelDetail = cancelled && activeTaskId
+          ? `; cancel ${cancelConfirmed ? 'confirmed' : 'not confirmed'}`
+          : '';
         const reason =
           err instanceof A2ABoundaryError
             ? err.message
@@ -1271,10 +1289,11 @@ export function createA2AAdapter({
                   ? err.message
                   : 'Transport or execution error';
 
-        await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason })}`, 'stderr');
-        return makeResult(1, 'A2A execution failed', {
+        await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason, ...(cancelled ? { cancelled: true, cancelConfirmed } : {}) })}`, 'stderr');
+        return makeResult(1, cancelled ? '' : 'A2A execution failed', {
           timedOut,
-          errorMessage: `${reason}${dispatched ? ' (request was dispatched to A2A peer)' : ''}`,
+          ...(cancelled ? { cancelled: true, cancelConfirmed } : {}),
+          errorMessage: `${reason}${dispatched ? ` (request was dispatched to A2A peer${cancelDetail})` : ''}`,
           errorCode: err instanceof A2ABoundaryError ? err.code : undefined,
           ...(!dispatched ? { executionRecovery: { kind: 'bootstrap', providerWorkStarted: false } } : {}),
         });
