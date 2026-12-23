@@ -17,6 +17,7 @@ const {
 } = await import(`./a2a-client.mjs${_q}`);
 const {
   buildPaperclipMetadata,
+  buildSourceAttribution,
   executePaperclipActions,
   extractPaperclipActions,
   extractRuntimeSkills,
@@ -872,6 +873,7 @@ export function createA2AAdapter({
 
         let issue = null;
         let comments = [];
+        let attributedComments = [];
         let promptText = '';
         let briefText = '';
         const childCommentId = ctx[durableChild]?.commentId;
@@ -911,7 +913,19 @@ export function createA2AAdapter({
 
             let triggerComments = [];
             if (verifiedSnapshot) {
-              triggerComments = [verifiedSnapshot];
+              // Keep the verified snapshot body immutable; enrich missing author
+              // fields from the authoritative Paperclip comments readback.
+              const liveMatch = comments.find(c => c?.id === verifiedSnapshot.id);
+              const enrichedSnap = liveMatch
+                ? {
+                    ...verifiedSnapshot,
+                    authorUserId: verifiedSnapshot.authorUserId ?? liveMatch.authorUserId ?? null,
+                    authorAgentId: verifiedSnapshot.authorAgentId ?? liveMatch.authorAgentId ?? null,
+                    authorType: verifiedSnapshot.authorType ?? liveMatch.authorType ?? null,
+                    onBehalfOfUserId: verifiedSnapshot.onBehalfOfUserId ?? liveMatch.onBehalfOfUserId ?? null,
+                  }
+                : verifiedSnapshot;
+              triggerComments = [enrichedSnap];
             } else {
               const batchedIds = Array.isArray(ctx.context?.wakeCommentIds) ? ctx.context.wakeCommentIds : [];
               const explicitIds = [...new Set([...batchedIds, ctx.context?.commentId, ctx.context?.wakeCommentId].map(readString).filter(Boolean))];
@@ -938,6 +952,7 @@ export function createA2AAdapter({
             const combinedBody = actionable.length === 1
               ? actionable[0].body.trim()
               : actionable.map((c, idx) => `[Comment ${idx + 1}/${actionable.length}]\n${c.body.trim()}`).join('\n\n');
+            attributedComments = actionable;
             briefText = combinedBody;
             promptText = buildCommentPrompt({
               issue,
@@ -1007,7 +1022,14 @@ export function createA2AAdapter({
                 comments: ctx[durableChild]?.wakeIds ? comments.filter(c => !ctx[durableChild].wakeIds.includes(c?.id) || c?.id === childCommentId) : comments,
                 includeCompanyContext: config.includeCompanyContext,
               })
-            : { issue, comments: ctx[durableChild]?.wakeIds ? comments.filter(c => !ctx[durableChild].wakeIds.includes(c?.id) || c?.id === childCommentId) : comments, documents: [], workProducts: [], team: [], projects: [], goals: [], assignedIssues: [] };
+            : { issue, comments: ctx[durableChild]?.wakeIds ? comments.filter(c => !ctx[durableChild].wakeIds.includes(c?.id) || c?.id === childCommentId) : comments, documents: [], workProducts: [], team: [], users: [], projects: [], goals: [], assignedIssues: [] };
+
+        const attribution = buildSourceAttribution({
+          issue,
+          triggerComments: attributedComments,
+          users: enriched.users || [],
+          team: enriched.team || [],
+        });
 
         const contextBlock = formatContextBlock({
           config,
@@ -1016,9 +1038,10 @@ export function createA2AAdapter({
           instructionsBundle,
           skills,
           hasExistingContext: Boolean(existingContextId),
+          attribution,
         });
         const fullPromptText = contextBlock ? `${contextBlock}\n\n## Current Request\n${promptText}` : promptText;
-        const paperclipMetadata = buildPaperclipMetadata({ config, ctx, enriched, skills });
+        const paperclipMetadata = buildPaperclipMetadata({ config, ctx, enriched, skills, attribution });
 
         const client = createA2AClient({
           endpoint: config.endpoint,
