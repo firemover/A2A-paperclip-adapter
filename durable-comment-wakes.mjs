@@ -134,7 +134,7 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       exitCode: 1,
       signal: null,
       timedOut: false,
-      summary: 'Wake needs attention',
+      summary: '',
       errorMessage: 'Issue lock is held after the bounded wait; this wake is recorded but delivery is not assured. Inspect the journal; retry only after confirming dispatch did not occur, or reconcile the claim.',
       executionRecovery: bootstrapRecovery,
       resultJson: {
@@ -164,6 +164,12 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
   let failureResult = null;
   const excludedIds = [];
   let excludeAssignment = false;
+  const formatDispatchedFailure = (raw, fallback) => {
+    const base = raw || fallback;
+    return base.includes('(request was dispatched to A2A peer')
+      ? base
+      : `${base} (request was dispatched to A2A peer)`;
+  };
   const reconcile = async (message, extra = {}) => {
     await log(`[a2a] Comment wake requires reconciliation: ${message}`, 'stderr');
     return {
@@ -286,7 +292,8 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
         failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Assignment execution failed' };
         continue;
       }
-      return await reconcile(`${res?.errorMessage || 'Assignment execution failed'} (request was dispatched to A2A peer)`, {
+      return await reconcile(formatDispatchedFailure(res?.errorMessage, 'Assignment execution failed'), {
+        ...(res?.timedOut ? { timedOut: true } : {}),
         ...(res?.cancelled ? { cancelled: true, cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
       });
     }
@@ -329,7 +336,8 @@ export async function processDurableComments({ ctx, config, issueId, wakeReason,
       failureResult = failureResult || res || { exitCode: 1, signal: null, timedOut: false, errorMessage: 'Comment execution failed' };
       continue;
     }
-    return await reconcile(`${res?.errorMessage || 'Comment execution failed'} (request was dispatched to A2A peer)`, {
+    return await reconcile(formatDispatchedFailure(res?.errorMessage, 'Comment execution failed'), {
+      ...(res?.timedOut ? { timedOut: true } : {}),
       ...(res?.cancelled ? { cancelled: true, cancelConfirmed: Boolean(res.cancelConfirmed) } : {}),
     });
   }

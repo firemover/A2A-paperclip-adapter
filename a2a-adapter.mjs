@@ -802,6 +802,7 @@ export function createA2AAdapter({
       let dispatched = false;
       let cancelListener = null;
       let cancelPromise = null;
+      let timeoutSignal = null;
 
       try {
         if (typeof ctx.onCancellationReady === 'function') {
@@ -809,7 +810,7 @@ export function createA2AAdapter({
         }
         ctx.signal?.throwIfAborted();
 
-        const timeoutSignal = AbortSignal.timeout(config.timeoutSec * 1000);
+        timeoutSignal = AbortSignal.timeout(config.timeoutSec * 1000);
         const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeoutSignal]) : timeoutSignal;
 
         await log(`[a2a] Discovering Agent Card at ${config.cardUrl || config.endpoint}`);
@@ -1248,12 +1249,12 @@ export function createA2AAdapter({
           },
         );
       } catch (err) {
-        const timedOut = err?.name === 'TimeoutError';
         const cancelled = Boolean(ctx.signal?.aborted);
+        const timedOut = !cancelled && (Boolean(timeoutSignal?.aborted) || err?.name === 'TimeoutError');
         let cancelConfirmed = false;
-        if (cancelled && activeTaskId) {
+        if ((cancelled || timedOut) && activeTaskId) {
           if (!cancelPromise) {
-            // Best-effort cancel if abort fired before listener attached or task arrived late
+            // Best-effort cancel if abort/timeout fired with an active peer task
             const cancelClient = createA2AClient({
               endpoint: config.endpoint,
               authHeaders: config.authHeaders,
@@ -1267,11 +1268,11 @@ export function createA2AAdapter({
           cancelConfirmed = Boolean(await cancelPromise);
           await log(`[a2a] Peer cancellation ${cancelConfirmed ? 'confirmed' : 'not confirmed'} for task ${activeTaskId}`);
         }
-        const cancelDetail = cancelled && activeTaskId
+        const cancelDetail = (cancelled || timedOut) && activeTaskId
           ? `; cancel ${cancelConfirmed ? 'confirmed' : 'not confirmed'}`
           : '';
         const reason =
-          err instanceof A2ABoundaryError
+          err instanceof A2ABoundaryError && !timedOut
             ? err.message
             : cancelled
               ? 'Paperclip cancelled the run'
@@ -1281,18 +1282,19 @@ export function createA2AAdapter({
                   ? err.message
                   : 'Transport or execution error';
 
-        await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason, ...(cancelled ? { cancelled: true, cancelConfirmed } : {}) })}`, 'stderr');
+        await log(`[a2a:event] type=error data=${JSON.stringify({ message: reason, ...(cancelled ? { cancelled: true, cancelConfirmed } : {}), ...(timedOut ? { timedOut: true, cancelConfirmed } : {}) })}`, 'stderr');
         const bootstrapRecovery = !dispatched
           ? { kind: 'bootstrap', providerWorkStarted: false }
           : null;
         const cancelMeta = cancelled && (!dispatched || cancelConfirmed)
           ? { state: 'acknowledged', forced: false }
           : null;
-        return makeResult(1, cancelled ? '' : 'A2A execution failed', {
+        return makeResult(1, (cancelled || timedOut) ? '' : 'A2A execution failed', {
           timedOut,
           ...(cancelled ? { cancelled: true, cancelConfirmed } : {}),
+          ...(timedOut && activeTaskId ? { cancelConfirmed } : {}),
           errorMessage: `${reason}${dispatched ? ` (request was dispatched to A2A peer${cancelDetail})` : ''}`,
-          errorCode: err instanceof A2ABoundaryError ? err.code : undefined,
+          errorCode: err instanceof A2ABoundaryError && !timedOut ? err.code : undefined,
           ...(bootstrapRecovery ? { executionRecovery: bootstrapRecovery } : {}),
           ...((bootstrapRecovery || cancelMeta)
             ? {
