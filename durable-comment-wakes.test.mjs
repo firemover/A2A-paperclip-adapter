@@ -529,3 +529,33 @@ test('dispatched abort keeps claim for reconciliation while returning empty summ
     assert.equal(sqliteQuery(path, 'SELECT COUNT(*) FROM issue_locks')[0][0], 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('lock-held exit returns empty summary and dispatched timeout preserves timedOut without duplicate suffix', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wake-hygiene-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.comments.push({ id: 'first', body: 'one', createdAt: cutover }, { id: 'second', body: 'two', createdAt: '2099-01-02T00:00:00.000Z' });
+    h.args.ctx.context.commentId = 'first';
+    h.args.executeOne = async (_id, _comment, _session, onDispatch) => {
+      onDispatch();
+      return {
+        exitCode: 1,
+        timedOut: true,
+        summary: '',
+        errorMessage: 'A2A deadline exceeded (1800s) (request was dispatched to A2A peer; cancel confirmed)',
+      };
+    };
+    const timed = await processDurableComments(h.args);
+    assert.equal(timed.exitCode, 1);
+    assert.equal(timed.timedOut, true);
+    assert.equal(timed.summary, '');
+    assert.equal(timed.errorMessage.split('(request was dispatched to A2A peer').length - 1, 1, timed.errorMessage);
+
+    h.args.ctx.context.commentId = 'second';
+    const busy = await processDurableComments(h.args);
+    assert.equal(busy.exitCode, 1);
+    assert.equal(busy.summary, '');
+    assert.match(busy.errorMessage, /Issue lock is held/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
