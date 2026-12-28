@@ -1312,45 +1312,52 @@ test('getConfigSchema has strictly unique field keys and pre-dispatch abort repo
 });
 
 test('timeoutSec expiry throwing AbortError marks timedOut=true, cancels active task, and returns empty summary', async () => {
+  // AbortSignal.timeout() uses an unref'd timer in Node 20/22; keep the event
+  // loop ref'd while the mock in-memory tasks/get promise awaits abort.
+  const keepAlive = setInterval(() => {}, 1000);
   let cancelCalled = false;
-  const f = makeFixture({
-    config: { transportMode: 'polling', timeoutSec: 5, pollIntervalMs: 100 },
-    a2aHandler: async (rpc, opts) => {
-      if (rpc.method === 'message/send') {
-        return Response.json({
-          jsonrpc: '2.0',
-          id: rpc.id,
-          result: { id: 'task-timeout-1', contextId: 'ctx-timeout-1', status: { state: 'working' } },
-        });
-      }
-      if (rpc.method === 'tasks/get') {
-        await new Promise((_, reject) => {
-          opts?.signal?.addEventListener('abort', () => {
-            const abortErr = new Error('The operation was aborted');
-            abortErr.name = 'AbortError';
-            reject(abortErr);
-          }, { once: true });
-        });
-      }
-      if (rpc.method === 'tasks/cancel') {
-        cancelCalled = true;
-        return Response.json({
-          jsonrpc: '2.0',
-          id: rpc.id,
-          result: { id: 'task-timeout-1', contextId: 'ctx-timeout-1', status: { state: 'canceled' } },
-        });
-      }
-      throw new Error(`Unexpected RPC ${rpc.method}`);
-    },
-  });
-  const r = await f.adapter.execute(f.ctx);
-  assert.equal(r.exitCode, 1);
-  assert.equal(r.timedOut, true);
-  assert.equal(r.summary, '');
-  assert.equal(cancelCalled, true);
-  assert.equal(r.cancelConfirmed, true);
-  assert.match(r.errorMessage, /A2A deadline exceeded \(5s\)/);
-  assert.match(r.errorMessage, /cancel confirmed/);
+  try {
+    const f = makeFixture({
+      config: { transportMode: 'polling', timeoutSec: 5, pollIntervalMs: 100 },
+      a2aHandler: async (rpc, opts) => {
+        if (rpc.method === 'message/send') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { id: 'task-timeout-1', contextId: 'ctx-timeout-1', status: { state: 'working' } },
+          });
+        }
+        if (rpc.method === 'tasks/get') {
+          await new Promise((_, reject) => {
+            opts?.signal?.addEventListener('abort', () => {
+              const abortErr = new Error('The operation was aborted');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            }, { once: true });
+          });
+        }
+        if (rpc.method === 'tasks/cancel') {
+          cancelCalled = true;
+          return Response.json({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { id: 'task-timeout-1', contextId: 'ctx-timeout-1', status: { state: 'canceled' } },
+          });
+        }
+        throw new Error(`Unexpected RPC ${rpc.method}`);
+      },
+    });
+    const r = await f.adapter.execute(f.ctx);
+    assert.equal(r.exitCode, 1);
+    assert.equal(r.timedOut, true);
+    assert.equal(r.summary, '');
+    assert.equal(cancelCalled, true);
+    assert.equal(r.cancelConfirmed, true);
+    assert.match(r.errorMessage, /A2A deadline exceeded \(5s\)/);
+    assert.match(r.errorMessage, /cancel confirmed/);
+  } finally {
+    clearInterval(keepAlive);
+  }
 });
 
 test('retries transient 502/503 on Agent Card and tasks/get polling but never retries message/send', async () => {
