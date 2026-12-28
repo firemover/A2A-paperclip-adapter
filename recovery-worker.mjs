@@ -2,6 +2,7 @@
 // itself revalidates the issue and serializes access to the shared journal.
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -11,7 +12,7 @@ export function validateConfig(c) {
   const url = new URL(c.apiUrl);
   if (url.username || url.password || url.search || url.hash || !['http:', 'https:'].includes(url.protocol)) throw new Error('Invalid API URL');
   if (url.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) throw new Error('HTTP API must be loopback');
-  if (!c.company || !c.agent || !c.path?.startsWith('/') || !c.cutover || !c.tokenFile?.startsWith('/')) throw new Error('Missing recovery configuration');
+  if (!c.company || !c.agent || typeof c.path !== 'string' || !isAbsolute(c.path) || !c.cutover || typeof c.tokenFile !== 'string' || !isAbsolute(c.tokenFile)) throw new Error('Missing recovery configuration');
   return { ...c, apiUrl: url.href.replace(/\/$/, '') };
 }
 
@@ -85,7 +86,7 @@ export async function run(config, { signal, log = console.error } = {}) {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const stop = new AbortController();
   process.once('SIGINT', () => stop.abort());
   process.once('SIGTERM', () => stop.abort());

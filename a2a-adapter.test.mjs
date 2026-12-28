@@ -1352,3 +1352,231 @@ test('timeoutSec expiry throwing AbortError marks timedOut=true, cancels active 
   assert.match(r.errorMessage, /A2A deadline exceeded \(5s\)/);
   assert.match(r.errorMessage, /cancel confirmed/);
 });
+
+test('retries transient 502/503 on Agent Card and tasks/get polling but never retries message/send', async () => {
+  let cardCalls = 0;
+  let pollCalls = 0;
+  const okFixture = makeFixture({
+    config: { transportMode: 'polling', pollIntervalMs: 100 },
+    cardHook: async () => {
+      cardCalls += 1;
+      if (cardCalls === 1) return new Response('Bad Gateway', { status: 502 });
+      return null;
+    },
+    a2aHandler: async (rpc) => {
+      if (rpc.method === 'message/send') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: { id: 'task-retry-1', contextId: 'ctx-retry-1', status: { state: 'working' } },
+        });
+      }
+      if (rpc.method === 'tasks/get') {
+        pollCalls += 1;
+        if (pollCalls === 1) return new Response('Service Unavailable', { status: 503 });
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            id: 'task-retry-1',
+            contextId: 'ctx-retry-1',
+            status: { state: 'completed' },
+            artifacts: [{ parts: [{ kind: 'text', text: 'Recovered after transient 503.' }] }],
+          },
+        });
+      }
+      throw new Error(`Unexpected ${rpc.method}`);
+    },
+  });
+  const okRes = await okFixture.adapter.execute(okFixture.ctx);
+  assert.equal(okRes.exitCode, 0, okRes.errorMessage);
+  assert.equal(cardCalls, 2);
+  assert.equal(pollCalls, 2);
+
+  let sendCalls = 0;
+  const failSend = makeFixture({
+    config: { transportMode: 'polling' },
+    a2aHandler: async (rpc) => {
+      if (rpc.method === 'message/send') {
+        sendCalls += 1;
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      throw new Error(`Unexpected ${rpc.method}`);
+    },
+  });
+  const failRes = await failSend.adapter.execute(failSend.ctx);
+  assert.equal(failRes.exitCode, 1);
+  assert.equal(sendCalls, 1, 'non-idempotent message/send must never auto-retry');
+});
+
+test('falls back from in_review to done when Paperclip returns HTTP 422 invalid_issue_disposition', async () => {
+  const f = makeFixture();
+  const baseFetcher = f.ctx.fetcher || null;
+  const patchStatuses = [];
+  const customAdapter = createA2AAdapter({
+    delay: async () => {},
+    fetcher: async (url, opts = {}) => {
+      const urlStr = String(url);
+      if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}` && opts.method === 'PATCH') {
+        const body = JSON.parse(opts.body);
+        patchStatuses.push(body.status);
+        if (body.status === 'in_review') {
+          return Response.json(
+            { error: 'invalid_issue_disposition: Agent-authored updates that move an issue to in_review must include a real review path.' },
+            { status: 422 },
+          );
+        }
+        return Response.json({ id: ISSUE_ID, companyId: COMPANY_ID, status: body.status });
+      }
+      if (urlStr === `http://127.0.0.1:3100/api/issues/${ISSUE_ID}`) {
+        return Response.json({
+          id: ISSUE_ID,
+          companyId: COMPANY_ID,
+          identifier: 'CON-42',
+          title: 'Disposition fallback test',
+          description: 'Verify 422 fallback.',
+          status: 'todo',
+          assigneeAgentId: AGENT_ID,
+        });
+      }
+      if (urlStr.endsWith('/checkout')) return Response.json({ ok: true });
+      if (urlStr.endsWith('/comments') && opts.method === 'POST') return Response.json({ id: 'comment-settled-1' });
+      if (urlStr.endsWith('/comments')) return Response.json([]);
+      if (urlStr.includes('/api/companies/') || urlStr.includes('/documents') || urlStr.includes('/work-products')) {
+        return Response.json([]);
+      }
+      if (urlStr.endsWith('/.well-known/agent-card.json')) {
+        return Response.json({
+          name: 'Ouroboros',
+          version: '2.0.0',
+          protocolVersion: '0.3.0',
+          preferredTransport: 'JSONRPC',
+          url: ENDPOINT,
+          capabilities: { streaming: false },
+        });
+      }
+      const rpc = JSON.parse(opts.body);
+      return Response.json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Completed task cleanly.' }] },
+      });
+    },
+  });
+  void baseFetcher;
+  const r = await customAdapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.deepEqual(patchStatuses, ['in_review', 'done']);
+  assert.equal(r.resultJson?.settledStatus, 'done');
+});
+
+test('minimal A2A reference server rejects oversized payloads > 1 MiB with HTTP 413', async (t) => {
+  const server = createMinimalA2AServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const huge = JSON.stringify({ jsonrpc: '2.0', id: '1', method: 'message/send', params: { pad: 'x'.repeat(1024 * 1024 + 256) } });
+  const res = await fetch(`http://127.0.0.1:${port}/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: huge,
+  });
+  assert.equal(res.status, 413);
+});
+
+test('CLI cmdConnect merges existing adapterConfig with expectedConfigurationRevision and cmdDoctor inspects company agents', async () => {
+  const { cmdConnect, cmdDoctor, cmdListAgents, buildSystemdUnit } = await import('./bin/install.mjs');
+  let patchedBody = null;
+  const mockFetcher = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.endsWith('/api/health')) return Response.json({ status: 'ok' });
+    if (u.endsWith('/api/adapters/a2a_agent')) return Response.json({ type: 'a2a_agent', version: '1.0.0', loaded: true });
+    if (u.endsWith('/api/adapters/a2a_agent/config-schema')) return Response.json(getConfigSchema());
+    if (u.endsWith('/api/adapters/a2a_agent/ui-parser.js')) return new Response('module.exports={};', { status: 200 });
+    if (u.endsWith('/.well-known/agent-card.json')) {
+      return Response.json({
+        name: 'Ouroboros',
+        version: '2.0.0',
+        protocolVersion: '0.3.0',
+        preferredTransport: 'JSONRPC',
+        url: ENDPOINT,
+        capabilities: { streaming: true },
+        skills: [],
+      });
+    }
+    if (u.endsWith('/api/companies')) {
+      return Response.json([{ id: COMPANY_ID, name: 'Continuum', issuePrefix: 'CON', status: 'active' }]);
+    }
+    if (u.endsWith(`/api/companies/${COMPANY_ID}/agents`)) {
+      return Response.json([{
+        id: AGENT_ID,
+        name: 'Ouroboros A2A',
+        role: 'engineer',
+        status: 'idle',
+        adapterType: 'a2a_agent',
+        adapterConfig: { endpoint: ENDPOINT, commentJournalPath: '/var/lib/a2a/journal.sqlite' },
+      }]);
+    }
+    if (u.endsWith(`/api/agents/${AGENT_ID}`) && (!opts.method || opts.method === 'GET')) {
+      return Response.json({
+        id: AGENT_ID,
+        name: 'Ouroboros A2A',
+        adapterType: 'a2a_agent',
+        configurationRevision: 'rev-42',
+        adapterConfig: {
+          endpoint: ENDPOINT,
+          timeoutSec: 1800,
+          completeStatus: 'done',
+          commentJournalPath: '/var/lib/a2a/journal.sqlite',
+          commentCutover: '2026-12-22T00:00:00Z',
+        },
+      });
+    }
+    if (u.endsWith(`/api/companies/${COMPANY_ID}/adapters/a2a_agent/test-environment`)) {
+      return Response.json({ status: 'pass', checks: [] });
+    }
+    if (u.endsWith(`/api/agents/${AGENT_ID}`) && opts.method === 'PATCH') {
+      patchedBody = JSON.parse(opts.body);
+      return Response.json({ id: AGENT_ID, ...patchedBody });
+    }
+    throw new Error(`Unhandled mock URL ${u}`);
+  };
+
+  const connectReport = await cmdConnect(
+    { _: ['connect'], paperclip: 'http://127.0.0.1:3100', company: 'CON', endpoint: ENDPOINT, name: 'Ouroboros A2A', 'access-mode': 'full_api' },
+    { fetcher: mockFetcher, silent: true },
+  );
+  assert.equal(connectReport.ok, true);
+  assert.equal(connectReport.action, 'updated');
+  assert.equal(patchedBody.expectedConfigurationRevision, 'rev-42');
+  assert.equal(patchedBody.adapterConfig.commentJournalPath, '/var/lib/a2a/journal.sqlite');
+  assert.equal(patchedBody.adapterConfig.timeoutSec, 1800);
+  assert.equal(patchedBody.adapterConfig.completeStatus, 'done');
+  assert.equal(patchedBody.adapterConfig.paperclipAccessMode, 'full_api');
+
+  const listReport = await cmdListAgents(
+    { _: ['list-agents'], paperclip: 'http://127.0.0.1:3100', company: 'CON' },
+    { fetcher: mockFetcher, silent: true },
+  );
+  assert.equal(listReport.count, 1);
+  assert.equal(listReport.agents[0].durableJournalEnabled, true);
+
+  const doctorReport = await cmdDoctor(
+    { _: ['doctor'], paperclip: 'http://127.0.0.1:3100', company: 'CON' },
+    { fetcher: mockFetcher, silent: true },
+  );
+  assert.equal(doctorReport.ok, true);
+  assert.equal(doctorReport.company.agents.length, 1);
+  assert.equal(doctorReport.company.agents[0].status, 'pass');
+
+  const unit = buildSystemdUnit({
+    apiUrl: 'http://127.0.0.1:3100/api',
+    company: COMPANY_ID,
+    agent: AGENT_ID,
+    path: join(tmpdir(), 'journal.sqlite'),
+    cutover: '2026-12-22T00:00:00Z',
+    tokenFile: join(tmpdir(), 'recovery.token'),
+  });
+  assert.match(unit, /PAPERCLIP_COMPANY_ID=/);
+  assert.match(unit, /ExecStart=.*recovery-worker\.mjs/);
+});

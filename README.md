@@ -1,26 +1,63 @@
-# Paperclip Universal A2A Adapter (`a2a_agent`)
+# Paperclip Universal A2A Connector (`paperclip-a2a-adapter` v1.0.0)
 
-Universal [Paperclip](https://github.com/paperclipai/paperclip) external adapter for **any AI agent implementing the Agent2Agent (A2A) protocol**, built on top of the Continuum Paperclip adapter foundation.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20.0.0-339933.svg)](package.json)
+[![Protocol: A2A v0.3 & v1.0](https://img.shields.io/badge/Protocol-A2A%20v0.3%20%7C%20v1.0-6f42c1.svg)](AGENT_SETUP.md)
 
-Install this package **once** in Paperclip, then connect any number of A2A agents via CLI or Paperclip's UI — zero code changes, zero external runtime dependencies.
+Production-grade external adapter (`a2a_agent`) and SRE CLI (`paperclip-a2a`) connecting **[Paperclip](https://github.com/paperclipai/paperclip)** to **any AI agent implementing the Agent2Agent (A2A) protocol** — with zero third-party npm runtime dependencies, multi-turn `contextId` sessions, verified sender attribution, structured Paperclip actions, and an optional crash-safe SQLite durable comment queue.
 
-> **Подключаете ИИ-агента?** Просто передайте ему файл **[`AGENT_SETUP.md`](AGENT_SETUP.md)** — там готовый промпт, контракт A2A, эталонный сервер [`examples/minimal-a2a-agent.mjs`](examples/minimal-a2a-agent.mjs) и машиночитаемый CLI (`--json`) для самостоятельного разворачивания и подключения.
+> **Подключаете ИИ-агента?** Передайте ему **[`AGENT_SETUP.md`](AGENT_SETUP.md)** — готовый промпт, контракт A2A, эталонный сервер [`examples/minimal-a2a-agent.mjs`](examples/minimal-a2a-agent.mjs) и машиночитаемый CLI (`--json`) для самостоятельного разворачивания.  
+> **Разворачиваете в продакшен?** См. **[`OPERATIONS.md`](OPERATIONS.md)** (SRE runbook, `systemd`, durable queue, reconciliation) и **[`SECURITY.md`](SECURITY.md)** (модель угроз и изоляция токенов).
 
 ---
 
-## Быстрая установка (1 команда)
+## Архитектура / Architecture
 
-### Вариант A: One-liner скрипт (Linux / macOS)
+```mermaid
+flowchart LR
+  subgraph Paperclip["Paperclip Control Plane"]
+    UI["Board UI & Issues"]
+    HB["Heartbeat & Run Engine"]
+    API["Run-Scoped REST API & MCP"]
+  end
 
-Установка адаптера в локальный Paperclip (`http://127.0.0.1:3100`):
+  subgraph Connector["paperclip-a2a-adapter (v1.0.0)"]
+    AD["a2a_agent Adapter\n(27 UI Config Fields)"]
+    BR["Paperclip Bridge\n(Context, Source Attribution, Actions)"]
+    DJ["Durable SQLite Journal\n(Optional Single-Lock Queue)"]
+    RW["Recovery Coordinator\n(paperclip-a2a recovery-worker)"]
+    CL["A2A Client\n(v0.3/v1.0 JSON-RPC + SSE + Retries)"]
+  end
+
+  subgraph Peer["Any External A2A Agent"]
+    CARD["/.well-known/agent-card.json"]
+    RPC["JSON-RPC 2.0 + SSE Stream"]
+  end
+
+  UI --> HB --> AD
+  AD <--> DJ
+  RW -.->|"scans pending work"| DJ
+  RW -.->|"POST /agents/:id/wakeup"| HB
+  AD --> BR <-->|"run-scoped JWT stays local"| API
+  AD --> CL --> CARD
+  CL <-->|"Bearer / Basic / API-Key over HTTPS"| RPC
+```
+
+---
+
+## Быстрая установка / Quick Start
+
+### 1. One-liner установка (Linux / macOS)
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/firemover/continuum-paperclip-adapter/main/install.sh | bash
 ```
 
-Установка + автоматическое подключение вашего A2A-агента к компании Paperclip (например, `CON`):
+Установка адаптера + автоматическое подключение вашего A2A-агента к компании Paperclip:
+
 ```bash
 PAPERCLIP_URL="http://127.0.0.1:3100" \
-PAPERCLIP_EMAIL="you@example.com" \
+PAPERCLIP_EMAIL="admin@example.com" \
 PAPERCLIP_PASSWORD="your-password" \
 PAPERCLIP_COMPANY="CON" \
 A2A_ENDPOINT="http://127.0.0.1:18800/" \
@@ -28,102 +65,101 @@ A2A_AGENT_NAME="My A2A Agent" \
   bash install.sh
 ```
 
-### Вариант B: Из клонированного репозитория (CLI)
+### 2. Через CLI (`paperclip-a2a` / `node bin/install.mjs`)
 
 ```bash
 git clone https://github.com/firemover/continuum-paperclip-adapter.git
 cd continuum-paperclip-adapter
 
-# 1. Установить (или hot-reload) адаптер a2a_agent в Paperclip
-node bin/install.mjs install --paperclip http://127.0.0.1:3100
+# 1. Установить или hot-reload адаптер без перезапуска Paperclip
+node bin/install.mjs install --paperclip http://127.0.0.1:3100 --json
 
-# 2. Проверить любой A2A endpoint (Agent Card, протокол, streaming, auth)
-node bin/install.mjs probe http://127.0.0.1:18800/
+# 2. Проверить A2A Agent Card, версию протокола, SSE и схемы авторизации
+node bin/install.mjs probe http://127.0.0.1:18800/ --json
 
-# 3. Подключить A2A-агента к компании Paperclip
+# 3. Подключить (или безопасно обновить) A2A-агента в компании Paperclip
 node bin/install.mjs connect \
   --paperclip http://127.0.0.1:3100 \
   --company CON \
   --endpoint http://127.0.0.1:18800/ \
-  --name "My A2A Agent"
+  --name "My A2A Agent" \
+  --access-mode actions \
+  --json
 
-# 4. Диагностика установки
-node bin/install.mjs doctor --paperclip http://127.0.0.1:3100
-```
-*(Для Paperclip в режиме `authenticated` передайте `--email` / `--password` или переменные окружения `PAPERCLIP_EMAIL` / `PAPERCLIP_PASSWORD`. Все команды поддерживают `--json`.)*
-
-### Вариант C: Через UI Paperclip
-
-1. Откройте **Settings → Adapters → Install from local directory** и укажите путь к папке репозитория.
-2. Перейдите в **Agents → New Agent** и выберите **A2A Agent (Universal)** (`a2a_agent`).
-3. Укажите **A2A Endpoint URL** (и при необходимости аутентификацию) → нажмите **Test Environment** → сохраните.
-
----
-
-## Возможности (`a2a_agent`)
-
-- **Настройка в UI без кода**: `getConfigSchema()` рендерит 20 полей конфигурации (подключение, auth, протокол, транспорт, сессии, безопасность) прямо в интерфейсе Paperclip.
-- **Широкая совместимость с A2A**:
-  - автообнаружение Agent Card (`/.well-known/agent-card.json` + fallback `/.well-known/agent.json`, либо явный `cardUrl`);
-  - **A2A v0.3 JSON-RPC** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) и **A2A v1.0 JSON-RPC** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) с автоопределением и fallback;
-  - **SSE-стриминг** (`message/stream`), если поддерживается пиром, с автоматическим откатом на `message/send` + `tasks/get` polling;
-  - поддержка как `Task` (`artifacts`, `status.message`, `history`), так и прямых синхронных `Message`.
-- **Полный жизненный цикл и все возможности Paperclip (`v0.3.0`)**:
-  - **Instructions Bundle (`AGENTS.md`)** (`supportsInstructionsBundle: true`) — нативный редактор инструкций агента в UI Paperclip;
-  - **Paperclip Skills Catalog** (`listSkills` / `syncSkills`, `mode: "ephemeral"`) — инъекция назначенных скиллов в каждый запуск A2A;
-  - **Полный контекст компании** — карточка задачи, последние комментарии треда, документы задачи, work products, команда (`agents`), проекты (`projects`), цели (`goals`) и очередь задач при heartbeat;
-  - **Paperclip Actions (`paperclipAccessMode: "actions"`, по умолчанию)** — любой A2A-агент может создавать подзадачи (`create_subtask`), писать документы (`upsert_document`), добавлять work products (`create_work_product`), менять статус/приоритет/исполнителя (`update_issue`), комментировать другие задачи (`comment_issue`) и запрашивать одобрения (`request_approval`) через ```` ```paperclip-actions ```` или A2A `DataPart` — с отображением каждого действия как `tool_call`/`tool_result` в транскрипте UI;
-  - **Прямой доступ к Paperclip API + MCP (`paperclipAccessMode: "full_api"`)** — для доверенных автономных A2A-агентов (например, Ouroboros): передаёт run-scoped API-токен и `runtimeMcp` серверы для прямых вызовов любого эндпоинта Paperclip;
-  - **Хук найма (`onHireApproved`)** и **отчётность токенов/стоимости (`onUsage`, `costUsd`, `model`)** для дашборда бюджетов Paperclip;
-  - `issue_assigned`, `issue_commented` / `issue_mentioned` (с сохранением `contextId` через `sessionCodec`), `input-required`, отмена (`tasks/cancel`) и live-транскрипт (`ui-parser.cjs`).
-- **Безопасность**:
-  - JWT Paperclip (`ctx.authToken`) никогда не отправляется внешнему A2A-агенту;
-  - поддержка `none`, `bearer`, `basic`, `api_key`;
-  - удалённые URL требуют HTTPS (loopback HTTP разрешён; `allowInsecureRemoteHttp` только как явный dev-флаг);
-  - нейтрализация `@mentions` (`@` → `＠`) по умолчанию, фильтрация `pong`/эхо/квитанций и идемпотентность комментариев по `runId`.
-
-### Надёжная очередь comment-wake (опционально)
-
-По умолчанию действует прежнее поведение. Для устойчивой обработки комментариев и назначений включите durable-журнал в `adapterConfig` агента `a2a_agent`:
-
-```json
-{
-  "commentJournalPath": "/absolute/path/to/comment-journal.sqlite",
-  "commentCutover": "2026-12-22T00:00:00Z",
-  "timeoutSec": 600
-}
+# 4. Полная диагностика адаптера и всех A2A-агентов компании
+node bin/install.mjs doctor --paperclip http://127.0.0.1:3100 --company CON --json
 ```
 
-Перед включением создайте журнал с будущим временем cutover: `{"op":"init","path":"/absolute/path/to/comment-journal.sqlite","cutover":"..."}` на stdin команды `python3 -B comment_journal.py`. Нужен Python 3 со стандартным `sqlite3`; файл должен находиться на локальной файловой системе и иметь права `0600`. Комментарии, созданные до `commentCutover`, помечаются как quarantined и не доставляются. Разбор зависших claims и порядок восстановления описаны в [`openspec/changes/comment-wake-safety/operator-recovery.md`](openspec/changes/comment-wake-safety/operator-recovery.md).
+### 3. Через веб-интерфейс Paperclip
 
-В режиме `sessionStrategy: issue` журнал хранит последний подтверждённый контекст вместе с завершением события; при последующих запусках он имеет приоритет над сессией Paperclip. После аварии оставшийся lock требует проверки и ручного снятия; автоматический повтор для неоднозначной отправки не выполняется. Дубликат во время обработки может завершиться ошибкой и потребовать проверки: обычная ошибка адаптера не гарантирует автоматического повтора Paperclip. Для намеренного сброса сессии необходимо согласованно очистить checkpoint и сессию Paperclip согласно инструкции восстановления. Режимы `agent` и `run` на этот checkpoint не опираются.
-
----
-
-## Структура репозитория
-
-### Универсальный A2A-адаптер и установщик
-- `package.json` — манифест внешнего адаптера Paperclip и CLI (`paperclip-a2a`).
-- `install.sh` — one-liner установщик для Linux/macOS.
-- `bin/install.mjs` — CLI-установщик (`install`, `connect`, `probe`, `doctor`, `--json`).
-- `AGENT_SETUP.md` — подробная инструкция и промпт для ИИ-агента по разворачиванию и подключению.
-- `examples/minimal-a2a-agent.mjs` — минимальный эталонный A2A v0.3 JSON-RPC + SSE сервер без зависимостей.
-- `index.mjs` — точка входа внешнего адаптера Paperclip.
-- `a2a-adapter.mjs` — реализация `ServerAdapterModule` (`a2a_agent`).
-- `a2a-client.mjs` — универсальный A2A JSON-RPC + SSE клиент.
-- `ui-parser.cjs` — парсер логов транскрипта для UI Paperclip.
-- `a2a-adapter.test.mjs` — автотесты универсального адаптера и CLI.
-
-### Статический профиль Continuum (сохранён для обратной совместимости)
-- `bridge.mjs`, `dispatch-state.mjs`, `peer-template/`, `peer-ark/`, `binding.json.example`, `CONTRACT.md`, `bridge.test.mjs` (68 тестов).
+1. Откройте **Settings → Adapters → Install from local directory** и укажите путь к каталогу репозитория.
+2. Откройте **Agents → New Agent** и выберите **A2A Agent (Universal)** (`a2a_agent`).
+3. Заполните **A2A Endpoint URL** (и при необходимости аутентификацию) → нажмите **Test Environment** → сохраните.
 
 ---
 
-## Тесты
+## Ключевые возможности (`v1.0.0`)
+
+| Категория | Что реализовано |
+|---|---|
+| **Протоколы A2A** | Автообнаружение `/.well-known/agent-card.json` и `/.well-known/agent.json` (или `cardUrl`), **A2A v0.3** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) и **A2A v1.0** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) с автооткатом при `-32601`. |
+| **Транспорт и устойчивость** | Real-time **SSE streaming** с автофоллбэком на polling; автоматический retry с экспоненциальным backoff для идемпотентных чтений (`discoverAgentCard`, `tasks/get`) при `429`/`502`/`503`/`504` и сетевых сбоях без риска дублирования `message/send`. |
+| **Верифицированное авторство (`Source Attribution`)** | На каждом ходу (включая follow-up комментарии в существующем `contextId`) передаёт `issue_creator` и `comment_author` (`id`, `name`, `role`, `type`) из `/api/companies/:id/user-directory` в контексте и в `message.metadata.paperclip.attribution` без утечки email. |
+| **Все функции Paperclip** | `AGENTS.md` Instructions Bundle, каталог Paperclip Skills (`listSkills`/`syncSkills`), полный контекст компании (задача, тред, документы, work products, команда, проекты, цели), `paperclip-actions` (`update_issue`, `create_subtask`, `upsert_document`, `create_work_product`, `comment_issue`, `request_approval`), `onHireApproved` и биллинг (`onUsage` / `costUsd`). |
+| **3 уровня доверия** | `text_only` (только текст), `actions` (по умолчанию — действия через коннектор, JWT остаётся локально), `full_api` (прямой run-scoped REST API + `runtimeMcp` для доверенных агентов). |
+| **Durable SQLite Queue** | Опциональная локальная очередь (`comment_journal.py` + `recovery-worker.mjs`) сериализует конкурирующие комментарии и назначения под одним issue-lock с lease, защитой от TOCTOU-правок комментариев и строгой защитой от повторного выполнения отправленных задач. |
+| **Совместимость с Paperclip `v2026.1207.0+`** | Корректная обработка `operator_interrupted` (bounded `tasks/cancel`), метаданные `executionRecovery` для автоматического перезапуска pre-dispatch отмен и автофоллбэк `in_review → done` при `HTTP 422 invalid_issue_disposition`. |
+
+---
+
+## Справочник CLI (`paperclip-a2a`)
+
+Все команды поддерживают `--json` для автоматизации и ИИ-агентов:
 
 ```bash
-npm test
-# или по отдельности:
-node --test a2a-adapter.test.mjs
-node --test bridge.test.mjs
+paperclip-a2a --version [--json]
+paperclip-a2a install [--paperclip <url>] [--path <dir>] [--json]
+paperclip-a2a probe <endpoint> [--auth-type bearer|basic|api_key --auth-token <secret>] [--json]
+paperclip-a2a connect --company <prefix|id> --endpoint <url> [--name <name>] [--access-mode actions|full_api|text_only] [--json]
+paperclip-a2a list-agents --company <prefix|id> [--json]
+paperclip-a2a doctor [--company <prefix|id>] [--json]
+
+# Управление durable SQLite-журналом и systemd recovery-координатором:
+paperclip-a2a init-journal --path <abs-sqlite-path> --cutover <ISO-8601-with-tz> [--json]
+paperclip-a2a journal-status --path <abs-sqlite-path> --cutover <ISO-8601> [--company-id <u1> --agent-id <u2> --issue-id <u3>] [--json]
+paperclip-a2a journal-resolve --path <db> --cutover <iso> --company-id <u1> --agent-id <u2> --issue-id <u3> --kind comment --event-id <c-uuid> --from claimed --to pending|completed [--json]
+paperclip-a2a journal-unlock --path <db> --cutover <iso> --company-id <u1> --agent-id <u2> --issue-id <u3> --token <lock-token> [--json]
+paperclip-a2a journal-clear-session --path <db> --cutover <iso> --company-id <u1> --agent-id <u2> --issue-id <u3> [--json]
+paperclip-a2a systemd-unit --company-id <u1> --agent-id <u2> --path <db> --cutover <iso> --token-file <token-path> [--system] [--json]
+paperclip-a2a recovery-worker --company-id <u1> --agent-id <u2> --path <db> --cutover <iso> --token-file <token-path>
 ```
+
+---
+
+## Документация проекта
+
+- **[`AGENT_SETUP.md`](AGENT_SETUP.md)** — руководство и готовый промпт для самостоятельного подключения ИИ-агента.
+- **[`OPERATIONS.md`](OPERATIONS.md)** — продакшен-эксплуатация, расчёт таймаутов/lease, настройка `systemd` и регламент reconciliation.
+- **[`SECURITY.md`](SECURITY.md)** — архитектура безопасности, уровни изоляции и политика раскрытия уязвимостей.
+- **[`CHANGELOG.md`](CHANGELOG.md)** — история релизов (`v0.1.0` – `v1.0.0`).
+- **[`CONTRACT.md`](CONTRACT.md)** — контракт обратной совместимости со статическим профилем Continuum (`bridge.mjs`).
+
+---
+
+## Разработка и тесты
+
+```bash
+# Все Node.js тесты (адаптер, durable-очередь, recovery-worker, Continuum bridge)
+npm test
+
+# Python SQLite durable journal тесты
+npm run test:journal
+
+# Полный проверочный контур + аудит npm-пакета
+npm run test:all
+npm run pack:check
+```
+
+## Лицензия
+
+[MIT License](LICENSE)

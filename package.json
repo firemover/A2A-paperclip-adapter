@@ -1,18 +1,66 @@
 {
   "name": "paperclip-a2a-adapter",
-  "version": "0.3.0",
-  "description": "Universal Paperclip external adapter for any AI agent supporting the Agent2Agent (A2A) protocol, built on the Continuum adapter foundation",
+  "version": "1.0.0",
+  "description": "Production-ready Universal Paperclip external adapter and SRE CLI for any AI agent implementing the Agent2Agent (A2A v0.3 / v1.0) protocol",
   "type": "module",
   "license": "MIT",
+  "author": "Continuum Contributors",
+  "homepage": "https://github.com/firemover/continuum-paperclip-adapter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/firemover/continuum-paperclip-adapter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/firemover/continuum-paperclip-adapter/issues"
+  },
+  "keywords": [
+    "paperclip",
+    "paperclip-adapter",
+    "a2a",
+    "agent2agent",
+    "ai-agents",
+    "multi-agent",
+    "json-rpc",
+    "sse",
+    "mcp"
+  ],
   "bin": {
     "paperclip-a2a": "./bin/install.mjs"
   },
+  "files": [
+    "index.mjs",
+    "a2a-adapter.mjs",
+    "a2a-client.mjs",
+    "paperclip-bridge.mjs",
+    "durable-comment-wakes.mjs",
+    "recovery-worker.mjs",
+    "comment_journal.py",
+    "comment_journal_recovery.py",
+    "ui-parser.cjs",
+    "bridge.mjs",
+    "dispatch-state.mjs",
+    "bin/",
+    "examples/",
+    "peer-template/",
+    "peer-ark/",
+    "install.sh",
+    "binding.json.example",
+    "CONTRACT.md",
+    "AGENT_SETUP.md",
+    "OPERATIONS.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md"
+  ],
   "exports": {
     ".": "./index.mjs",
     "./ui-parser": "./ui-parser.cjs",
     "./a2a-adapter": "./a2a-adapter.mjs",
     "./a2a-client": "./a2a-client.mjs",
     "./paperclip-bridge": "./paperclip-bridge.mjs",
+    "./durable-comment-wakes": "./durable-comment-wakes.mjs",
+    "./recovery-worker": "./recovery-worker.mjs",
     "./bridge": "./bridge.mjs",
     "./dispatch-state": "./dispatch-state.mjs"
   },
@@ -20,10 +68,13 @@
     "adapterUiParser": "1"
   },
   "scripts": {
-    "test": "node --test bridge.test.mjs a2a-adapter.test.mjs durable-comment-wakes.test.mjs",
+    "test": "node --test bridge.test.mjs a2a-adapter.test.mjs durable-comment-wakes.test.mjs recovery-worker.test.mjs",
     "test:a2a": "node --test a2a-adapter.test.mjs",
+    "test:durable": "node --test durable-comment-wakes.test.mjs recovery-worker.test.mjs",
     "test:journal": "python3 -B -m unittest -v comment_journal_test",
     "test:continuum": "node --test bridge.test.mjs",
+    "test:all": "npm test && npm run test:journal",
+    "pack:check": "npm pack --dry-run",
     "install:paperclip": "node bin/install.mjs install",
     "connect": "node bin/install.mjs connect",
     "probe": "node bin/install.mjs probe",

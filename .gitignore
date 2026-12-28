@@ -3,3 +3,11 @@ peer.json
 binding.local.*
 node_modules/
 .DS_Store
+__pycache__/
+*.py[cod]
+*.tgz
+*.sqlite
+*.sqlite-*
+*.db
+.env
+.env.*

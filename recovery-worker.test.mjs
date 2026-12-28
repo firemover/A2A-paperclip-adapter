@@ -40,3 +40,9 @@ test('queryJournal honors PAPERCLIP_A2A_PYTHON and reports a clear error when mi
     else process.env.PAPERCLIP_A2A_PYTHON = prev;
   }
 });
+
+test('validateConfig requires absolute journal and tokenFile paths', () => {
+  assert.throws(() => validateConfig({ ...config, path: 'relative/test.db' }), /Missing recovery configuration/);
+  assert.throws(() => validateConfig({ ...config, tokenFile: 'relative/token' }), /Missing recovery configuration/);
+  assert.equal(validateConfig(config).apiUrl, 'http://127.0.0.1:3100/api');
+});
