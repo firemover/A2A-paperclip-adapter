@@ -10,15 +10,28 @@
  */
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const PORT = Number(process.env.PORT || 18900);
 const HOST = process.env.HOST || '127.0.0.1';
 const AGENT_NAME = process.env.AGENT_NAME || 'MinimalA2AAgent';
 const BEARER_TOKEN = process.env.A2A_BEARER_TOKEN || '';
 const BASE_URL = process.env.AGENT_PUBLIC_URL || `http://${HOST}:${PORT}/`;
+export const MAX_BODY_BYTES = 1024 * 1024;
+export const MAX_STORED_ITEMS = 500;
 
 const tasks = new Map();
 const contexts = new Map();
+
+function setBounded(map, key, value, maxSize = MAX_STORED_ITEMS) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
 
 /**
  * Replace this function with your own AI agent / LLM / tool loop.
@@ -68,18 +81,38 @@ function checkAuth(req) {
   return req.headers.authorization === `Bearer ${BEARER_TOKEN}`;
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolveBody, rejectBody) => {
     const chunks = [];
-    req.on('data', chunk => chunks.push(chunk));
+    let total = 0;
+    let settled = false;
+    req.on('data', chunk => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        req.resume();
+        const err = new Error(`Request body exceeded ${maxBytes} bytes`);
+        err.code = 'BODY_TOO_LARGE';
+        rejectBody(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch (err) {
-        reject(err);
+        rejectBody(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      rejectBody(err);
+    });
   });
 }
 
@@ -117,7 +150,10 @@ export function createMinimalA2AServer() {
     let rpc;
     try {
       rpc = await readJsonBody(req);
-    } catch {
+    } catch (err) {
+      if (err?.code === 'BODY_TOO_LARGE') {
+        return sendJson(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32600, message: err.message } });
+      }
       return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
     }
 
@@ -149,7 +185,7 @@ export function createMinimalA2AServer() {
 
       const replyText = await handlePrompt(userText, history);
       history.push({ user: userText, assistant: replyText });
-      contexts.set(contextId, history);
+      setBounded(contexts, contextId, history);
 
       const agentMessage = {
         role: 'agent',
@@ -165,7 +201,7 @@ export function createMinimalA2AServer() {
         history: [message, agentMessage],
         artifacts: [{ artifactId: 'reply', parts: [{ kind: 'text', text: replyText }] }],
       };
-      tasks.set(taskId, task);
+      setBounded(tasks, taskId, task);
 
       if (method === 'message/stream' || method === 'SendStreamingMessage') {
         res.writeHead(200, {
@@ -187,7 +223,7 @@ export function createMinimalA2AServer() {
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const server = createMinimalA2AServer();
   server.listen(PORT, HOST, () => {
     console.log(`${AGENT_NAME} A2A server listening at http://${HOST}:${PORT}/`);

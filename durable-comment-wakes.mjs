@@ -47,6 +47,59 @@ export async function initCommentJournal({ path, cutover }) {
   return { ok: true, path, cutover };
 }
 
+export async function getCommentJournalStatus({ path, cutover, prefix = null }) {
+  const prefixes = prefix ? [prefix] : await journal({ op: 'list_open', path, cutover });
+  const entries = [];
+  for (const p of Array.isArray(prefixes) ? prefixes : []) {
+    const status = await journal({ op: 'status', path, cutover, prefix: p });
+    entries.push({
+      company: p[0],
+      agent: p[1],
+      issue: p[2],
+      lock: status?.lock || null,
+      assignment: status?.assignment
+        ? { state: status.assignment[0], token: status.assignment[1] || null }
+        : null,
+      comments: Array.isArray(status?.comments)
+        ? status.comments.map(row => ({
+            commentId: row[0],
+            state: row[1],
+            reason: row[2] || null,
+            createdAt: row[3] || null,
+            token: row[4] || null,
+          }))
+        : [],
+    });
+  }
+  return { ok: true, path, cutover, openCount: entries.length, entries };
+}
+
+export async function resolveCommentJournalEvent({ path, cutover, prefix, kind, eventId = null, expectedState, newState }) {
+  const changed = Boolean(
+    await journal({
+      op: 'operator_resolve',
+      path,
+      cutover,
+      prefix,
+      kind,
+      ...(eventId ? { eventId } : {}),
+      expectedState,
+      newState,
+    }),
+  );
+  return { ok: changed, changed, prefix, kind, eventId: eventId || null, expectedState, newState };
+}
+
+export async function unlockCommentJournal({ path, cutover, prefix, expectedToken }) {
+  const unlocked = Boolean(await journal({ op: 'operator_unlock', path, cutover, prefix, expectedToken }));
+  return { ok: unlocked, unlocked, prefix };
+}
+
+export async function clearCommentJournalSession({ path, cutover, prefix }) {
+  const cleared = Boolean(await journal({ op: 'operator_clear_session', path, cutover, prefix }));
+  return { ok: cleared, cleared, prefix };
+}
+
 const DEFAULT_LEASE_SEC = 300;
 const DEFAULT_LOCK_WAIT_STEPS = 15;
 const DEFAULT_LOCK_POLL_MS = 200;

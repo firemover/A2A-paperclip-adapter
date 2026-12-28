@@ -571,6 +571,7 @@ export function createA2AAdapter({
           expectedCardName: config.expectedCardName,
           authHeaders: config.authHeaders,
           fetcher,
+          delay,
           signal,
           allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
         });
@@ -632,6 +633,7 @@ export function createA2AAdapter({
           expectedCardName: config.expectedCardName,
           authHeaders: config.authHeaders,
           fetcher,
+          delay,
           signal,
           allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
         });
@@ -820,6 +822,7 @@ export function createA2AAdapter({
           expectedCardName: config.expectedCardName,
           authHeaders: config.authHeaders,
           fetcher,
+          delay,
           signal,
           allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
         });
@@ -1194,6 +1197,7 @@ export function createA2AAdapter({
         await log(`[a2a:event] type=message data=${JSON.stringify({ text: formattedAnswer })}`);
 
         let commentId = null;
+        let settledStatus = null;
         if (issueId) {
           const actionFooter =
             actionResults.length > 0
@@ -1205,25 +1209,58 @@ export function createA2AAdapter({
           if (!explicitStatusUpdated && config.completeStatus !== 'unchanged') {
             try {
               await paperclipRequest(`/issues/${issueId}`, { status: config.completeStatus }, 'PATCH');
+              settledStatus = config.completeStatus;
             } catch (err) {
-              const detail = err instanceof Error ? err.message : String(err);
-              await log(`[a2a] Status update to ${config.completeStatus} failed: ${detail}`, 'stderr');
-              return makeResult(1, `A2A response posted, but issue status update to ${config.completeStatus} failed`, {
-                sessionParams: nextSessionParams,
-                sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
-                ...(billing || {}),
-                errorMessage: `Status update to ${config.completeStatus} failed after posting comment${commentId ? ` ${commentId}` : ''}: ${detail}`,
-                resultJson: {
-                  state: 'completed',
-                  agentCardName,
-                  taskId: outcome.taskId,
-                  contextId: outcome.contextId,
-                  commentId,
-                  issueId,
-                  statusUpdateFailed: true,
-                  ...(actionResults.length > 0 ? { actions: actionResults } : {}),
-                },
-              });
+              const isInvalidReviewDisposition =
+                config.completeStatus === 'in_review' &&
+                err instanceof A2ABoundaryError &&
+                err.code === 'HTTP_422' &&
+                /invalid_issue_disposition/i.test(err.message);
+              if (isInvalidReviewDisposition) {
+                try {
+                  await log('[a2a] Paperclip requires an explicit review path for in_review; settling issue status to done');
+                  await paperclipRequest(`/issues/${issueId}`, { status: 'done' }, 'PATCH');
+                  settledStatus = 'done';
+                } catch (fallbackErr) {
+                  const detail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+                  await log(`[a2a] Fallback status update to done failed: ${detail}`, 'stderr');
+                  return makeResult(1, `A2A response posted, but issue status update failed`, {
+                    sessionParams: nextSessionParams,
+                    sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
+                    ...(billing || {}),
+                    errorMessage: `Status update failed after posting comment${commentId ? ` ${commentId}` : ''}: ${detail}`,
+                    resultJson: {
+                      state: 'completed',
+                      agentCardName,
+                      taskId: outcome.taskId,
+                      contextId: outcome.contextId,
+                      commentId,
+                      issueId,
+                      statusUpdateFailed: true,
+                      ...(actionResults.length > 0 ? { actions: actionResults } : {}),
+                    },
+                  });
+                }
+              } else {
+                const detail = err instanceof Error ? err.message : String(err);
+                await log(`[a2a] Status update to ${config.completeStatus} failed: ${detail}`, 'stderr');
+                return makeResult(1, `A2A response posted, but issue status update to ${config.completeStatus} failed`, {
+                  sessionParams: nextSessionParams,
+                  sessionDisplayId: sessionCodec.getDisplayId(nextSessionParams),
+                  ...(billing || {}),
+                  errorMessage: `Status update to ${config.completeStatus} failed after posting comment${commentId ? ` ${commentId}` : ''}: ${detail}`,
+                  resultJson: {
+                    state: 'completed',
+                    agentCardName,
+                    taskId: outcome.taskId,
+                    contextId: outcome.contextId,
+                    commentId,
+                    issueId,
+                    statusUpdateFailed: true,
+                    ...(actionResults.length > 0 ? { actions: actionResults } : {}),
+                  },
+                });
+              }
             }
           }
         }
@@ -1244,6 +1281,7 @@ export function createA2AAdapter({
               contextId: outcome.contextId,
               commentId,
               issueId,
+              ...(settledStatus && settledStatus !== config.completeStatus ? { settledStatus } : {}),
               ...(actionResults.length > 0 ? { actions: actionResults } : {}),
             },
           },

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Node ${{ matrix.node }} + Python SQLite Journal
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python SQLite durable journal tests
+        run: npm run test:journal
+
+      - name: Run Node.js adapter, durable wakes, recovery worker, and bridge tests
+        run: npm test
+
+      - name: Verify CLI commands and systemd unit generator
+        run: |
+          node bin/install.mjs --version --json
+          node bin/install.mjs --help >/dev/null
+          node bin/install.mjs systemd-unit \
+            --company 00000000-0000-4000-8000-000000000001 \
+            --agent 00000000-0000-4000-8000-000000000002 \
+            --path /var/lib/paperclip-a2a/journal.sqlite \
+            --cutover 2026-12-22T00:00:00Z \
+            --token-file /etc/paperclip-a2a/recovery.token \
+            --json >/dev/null
+
+      - name: Validate npm package tarball contents
+        run: |
+          PACK_JSON="$(npm pack --dry-run --json)"
+          node -e '
+            const [pkg] = JSON.parse(process.argv[1]);
+            const paths = pkg.files.map(f => f.path);
+            for (const req of ["index.mjs", "a2a-adapter.mjs", "a2a-client.mjs", "comment_journal.py", "bin/install.mjs", "LICENSE", "SECURITY.md", "OPERATIONS.md"]) {
+              if (!paths.includes(req)) throw new Error("Missing required packaged file: " + req);
+            }
+            for (const p of paths) {
+              if (p.startsWith("openspec/") || p.endsWith(".test.mjs") || p.endsWith("_test.py") || p.includes("__pycache__")) {
+                throw new Error("Unwanted file leaked into package tarball: " + p);
+              }
+            }
+            console.log("Package tarball verified:", pkg.filename, "files:", paths.length);
+          ' "$PACK_JSON"

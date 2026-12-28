@@ -1,6 +1,52 @@
 export const MAX_JSON_BYTES = 1024 * 1024;
 export const MAX_SSE_BYTES = 4 * 1024 * 1024;
 export const MAX_POLLS = 250;
+export const DEFAULT_READ_MAX_ATTEMPTS = 3;
+export const DEFAULT_READ_RETRY_BASE_MS = 250;
+
+const TRANSIENT_HTTP_CODES = new Set(['HTTP_429', 'HTTP_502', 'HTTP_503', 'HTTP_504']);
+
+function defaultDelay(ms, _v, opts) {
+  return new Promise((resolve, reject) => {
+    if (opts?.signal?.aborted) {
+      reject(opts.signal.reason ?? new Error('The operation was aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(opts.signal.reason ?? new Error('The operation was aborted'));
+    };
+    const timer = setTimeout(() => {
+      opts?.signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function isTransientReadError(err, signal) {
+  if (signal?.aborted) return false;
+  if (err instanceof A2ABoundaryError) {
+    return TRANSIENT_HTTP_CODES.has(err.code);
+  }
+  if (!err || err.name === 'AbortError' || err.name === 'TimeoutError') return false;
+  return true;
+}
+
+async function withReadRetry(fn, { signal, delay = defaultDelay, maxAttempts = DEFAULT_READ_MAX_ATTEMPTS, baseDelayMs = DEFAULT_READ_RETRY_BASE_MS } = {}) {
+  let attempt = 0;
+  for (;;) {
+    attempt += 1;
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isTransientReadError(err, signal)) {
+        throw err;
+      }
+      await delay(baseDelayMs * (2 ** (attempt - 1)), undefined, { signal });
+    }
+  }
+}
 
 export const A2A_ACTIVE_STATES = new Set(['submitted', 'working']);
 export const A2A_TERMINAL_STATES = new Set([
@@ -254,6 +300,7 @@ export async function discoverAgentCard({
   expectedCardName = '',
   authHeaders = {},
   fetcher = globalThis.fetch,
+  delay = defaultDelay,
   signal,
   allowInsecureRemoteHttp = false,
 }) {
@@ -281,16 +328,23 @@ export async function discoverAgentCard({
 
   for (const candidateUrl of candidates) {
     try {
-      const response = await fetcher(candidateUrl, {
-        method: 'GET',
-        headers: { Accept: 'application/json', ...authHeaders },
-        redirect: 'error',
-        signal,
-      });
-      if (response.status === 404 && candidates.length > 1 && candidateUrl !== candidates.at(-1)) {
+      const fetched = await withReadRetry(async () => {
+        const response = await fetcher(candidateUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json', ...authHeaders },
+          redirect: 'error',
+          signal,
+        });
+        if (response.status === 404 && candidates.length > 1 && candidateUrl !== candidates.at(-1)) {
+          return { notFoundFallback: true, card: null };
+        }
+        const parsed = await readBoundedJson(response, 'Agent Card', signal);
+        return { notFoundFallback: false, card: parsed };
+      }, { signal, delay });
+      if (fetched.notFoundFallback) {
         continue;
       }
-      card = await readBoundedJson(response, 'Agent Card', signal);
+      card = fetched.card;
       resolvedCardUrl = candidateUrl;
       break;
     } catch (err) {
@@ -341,13 +395,7 @@ export function createA2AClient({
   authHeaders = {},
   protocolFamily = '0.3',
   fetcher = globalThis.fetch,
-  delay = (ms, _v, opts) => new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
-    opts?.signal?.addEventListener('abort', () => {
-      clearTimeout(timer);
-      reject(opts.signal.reason);
-    }, { once: true });
-  }),
+  delay = defaultDelay,
   runId = 'a2a',
   pollIntervalMs = 1200,
   maxPolls = MAX_POLLS,
@@ -658,7 +706,10 @@ export function createA2AClient({
     let polls = 0;
     while (A2A_ACTIVE_STATES.has(state) && taskId && polls < maxPolls) {
       await delay(pollIntervalMs, undefined, { signal });
-      const polled = await rpcWithFallback('get', { id: taskId }, signal);
+      const polled = await withReadRetry(
+        () => rpcWithFallback('get', { id: taskId }, signal),
+        { signal, delay },
+      );
       polls += 1;
       if (polled?.id && polled.id !== taskId) {
         throw new A2ABoundaryError('A2A task identity changed while polling', 'TASK_ID_MISMATCH');

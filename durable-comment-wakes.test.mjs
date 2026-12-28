@@ -559,3 +559,65 @@ test('lock-held exit returns empty summary and dispatched timeout preserves time
     assert.match(busy.errorMessage, /Issue lock is held/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('CLI journal-status, journal-resolve, journal-unlock, and journal-clear-session operate end-to-end', async () => {
+  const { cmdJournalStatus, cmdJournalResolve, cmdJournalUnlock, cmdJournalClearSession } = await import('./bin/install.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'wake-cli-'));
+  try {
+    const path = join(dir, 'journal.db');
+    const h = harness(path);
+    h.args.config.sessionStrategy = 'issue';
+    h.comments.push(
+      { id: 'done-1', body: 'first', createdAt: cutover },
+      { id: 'stuck-2', body: 'second', createdAt: '2099-01-02T00:00:00.000Z' },
+    );
+    h.args.ctx.context.wakeCommentIds = ['done-1', 'stuck-2'];
+    h.args.executeOne = async (id, _comment, _session, onDispatch) => {
+      onDispatch();
+      if (id === 'done-1') return { exitCode: 0, sessionParams: { contextId: 'ctx-saved', issueId: 'issue' } };
+      return { exitCode: 1, summary: '', errorMessage: 'peer crashed mid-flight' };
+    };
+    const runRes = await processDurableComments(h.args);
+    assert.equal(runRes.exitCode, 1);
+
+    const status1 = await cmdJournalStatus({ path, cutover }, { silent: true });
+    assert.equal(status1.openCount, 1);
+    const entry1 = status1.entries[0];
+    assert.ok(entry1.lock);
+    assert.equal(entry1.comments.length, 1);
+    assert.equal(entry1.comments[0].commentId, 'stuck-2');
+    assert.equal(entry1.comments[0].state, 'claimed');
+
+    const resolved = await cmdJournalResolve({
+      path,
+      cutover,
+      'company-id': 'company',
+      'agent-id': 'agent',
+      'issue-id': 'issue',
+      kind: 'comment',
+      'event-id': 'stuck-2',
+      from: 'claimed',
+      to: 'pending',
+    }, { silent: true });
+    assert.equal(resolved.changed, true);
+
+    const unlocked = await cmdJournalUnlock({
+      path,
+      cutover,
+      'company-id': 'company',
+      'agent-id': 'agent',
+      'issue-id': 'issue',
+      token: entry1.lock,
+    }, { silent: true });
+    assert.equal(unlocked.unlocked, true);
+
+    const cleared = await cmdJournalClearSession({
+      path,
+      cutover,
+      'company-id': 'company',
+      'agent-id': 'agent',
+      'issue-id': 'issue',
+    }, { silent: true });
+    assert.equal(cleared.cleared, true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
