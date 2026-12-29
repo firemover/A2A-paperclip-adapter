@@ -265,6 +265,12 @@ export function extractAnswerFromResult(res) {
 export function detectProtocolFamily(card, protocolMode = 'auto') {
   if (protocolMode === 'a2a-0.3') return '0.3';
   if (protocolMode === 'a2a-1.0') return '1.0';
+  if (Array.isArray(card?.supportedInterfaces)) {
+    const versions = card.supportedInterfaces.filter(i => i?.protocolBinding === 'JSONRPC').map(i => i.protocolVersion);
+    if (versions.includes('1.0')) return '1.0';
+    if (versions.includes('0.3')) return '0.3';
+    throw new A2ABoundaryError('No supported JSONRPC interface', 'UNSUPPORTED_TRANSPORT');
+  }
   const versions = [];
   if (typeof card?.protocolVersion === 'string') versions.push(card.protocolVersion);
   if (Array.isArray(card?.protocolVersions)) {
@@ -402,7 +408,20 @@ export function createA2AClient({
   onEvent = null,
 }) {
   let seq = 0;
-  let activeProtocol = protocolFamily;
+  const activeProtocol = protocolFamily;
+  const v1 = activeProtocol === '1.0';
+  function unwrap(result, stream = false) {
+    if (!v1) return result;
+    const types = { task: 'task', message: 'message', ...(stream ? {statusUpdate:'status-update', artifactUpdate:'artifact-update'} : {}) };
+    const keys = Object.keys(types).filter(k => result?.[k] != null);
+    const key = keys[0], value = result?.[key];
+    if (keys.length !== 1 || typeof value !== 'object' || Array.isArray(value) ||
+        (key === 'message' && (value.role !== 'ROLE_AGENT' || !Array.isArray(value.parts))) ||
+        (key === 'task' && (!value.id || !value.status?.state))) {
+      throw new A2ABoundaryError('Invalid A2A 1.0 response', 'INVALID_TASK');
+    }
+    return { ...value, kind: types[key] };
+  }
 
   const nextId = (method) => `${runId}:${method}:${++seq}`;
 
@@ -414,6 +433,7 @@ export function createA2AClient({
         'Content-Type': 'application/json',
         Accept: 'application/json',
         ...authHeaders,
+        ...(v1 ? { 'A2A-Version': '1.0' } : {}),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       redirect: 'error',
@@ -438,16 +458,8 @@ export function createA2AClient({
 
   async function rpcWithFallback(op, params, signal) {
     const methods = rpcMethodsForProtocol(activeProtocol);
-    try {
-      return await rpc(methods[op], params, signal);
-    } catch (err) {
-      if (err?.rpcCode === -32601 && activeProtocol === '1.0') {
-        activeProtocol = '0.3';
-        const fallbackMethods = rpcMethodsForProtocol('0.3');
-        return await rpc(fallbackMethods[op], params, signal);
-      }
-      throw err;
-    }
+    const result = await rpc(methods[op], params, signal);
+    return op === 'send' ? unwrap(result) : result;
   }
 
   async function streamMessage(params, signal) {
@@ -459,6 +471,7 @@ export function createA2AClient({
         'Content-Type': 'application/json',
         Accept: 'text/event-stream, application/json',
         ...authHeaders,
+        ...(v1 ? { 'A2A-Version': '1.0' } : {}),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id, method: methods.stream, params }),
       redirect: 'error',
@@ -481,7 +494,7 @@ export function createA2AClient({
         err.rpcCode = envelope.error.code;
         throw err;
       }
-      return { streamed: false, result: envelope?.result };
+      return { streamed: false, result: unwrap(envelope?.result) };
     }
 
     if (!response.body) {
@@ -517,7 +530,10 @@ export function createA2AClient({
         err.rpcCode = envelope.error.code;
         throw err;
       }
-      const ev = envelope?.result ?? envelope;
+      if (v1 && (envelope?.id !== id || envelope?.jsonrpc !== '2.0')) {
+        throw new A2ABoundaryError('Unmatched stream response', 'RPC_MISMATCH');
+      }
+      const ev = unwrap(envelope?.result ?? envelope, true);
       if (!ev || typeof ev !== 'object') return;
 
       if (ev.taskId && !taskId) taskId = ev.taskId;
@@ -592,6 +608,10 @@ export function createA2AClient({
       reader.releaseLock();
     }
 
+    if (v1 && taskId && (!finalTask || A2A_ACTIVE_STATES.has(normalizeTaskState(finalTask.status?.state)))) {
+      finalTask = await rpcWithFallback('get', {id: taskId}, signal);
+      if (finalTask?.id !== taskId) throw new A2ABoundaryError('Stream identity mismatch', 'TASK_ID_MISMATCH');
+    }
     if (finalTask) {
       return { streamed: true, result: finalTask, taskId, contextId, state };
     }
@@ -638,7 +658,15 @@ export function createA2AClient({
     signal,
     onTaskCreated = null,
   }) {
-    const sendParams = {
+    const sendParams = v1 ? {
+      message: { ...message, role: 'ROLE_USER', parts: message.parts.map(({kind, ...part}) => {
+        if (typeof part.text !== 'string' || (kind && kind !== 'text')) {
+          throw new A2ABoundaryError('Expected text part', 'INVALID_PART');
+        }
+        return part;
+      }) },
+      configuration: { returnImmediately: true },
+    } : {
       message,
       configuration: { blocking: false },
     };
