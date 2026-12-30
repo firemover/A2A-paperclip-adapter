@@ -28,7 +28,7 @@
     "mcp"
   ],
   "bin": {
-    "paperclip-a2a": "./bin/install.mjs"
+    "paperclip-a2a": "bin/install.mjs"
   },
   "files": [
     "index.mjs",
