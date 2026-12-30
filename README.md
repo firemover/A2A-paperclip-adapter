@@ -75,7 +75,7 @@ PAPERCLIP_EMAIL="admin@example.com" PAPERCLIP_PASSWORD="your-password" \
 ### 2. One-liner скрипт из GitHub (Linux / macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/firemover/continuum-paperclip-adapter/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/firemover/A2A-paperclip-adapter/main/install.sh | bash
 ```
 
 Установка адаптера + автоматическое подключение вашего A2A-агента к компании Paperclip:
@@ -93,8 +93,8 @@ A2A_AGENT_NAME="My A2A Agent" \
 ### 3. Из локального клона репозитория (`paperclip-a2a` / `node bin/install.mjs`)
 
 ```bash
-git clone https://github.com/firemover/continuum-paperclip-adapter.git
-cd continuum-paperclip-adapter
+git clone https://github.com/firemover/A2A-paperclip-adapter.git
+cd A2A-paperclip-adapter
 
 # 1. Установить или hot-reload адаптер без перезапуска Paperclip
 node bin/install.mjs install --paperclip http://127.0.0.1:3100 --json

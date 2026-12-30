@@ -6,7 +6,7 @@
 
 ## Быстрый промпт для вашего ИИ-агента (скопируйте и отправьте)
 
-> Прочитай `AGENT_SETUP.md` пакета `paperclip-a2a-adapter` (`https://github.com/firemover/continuum-paperclip-adapter`).
+> Прочитай `AGENT_SETUP.md` пакета `paperclip-a2a-adapter` (`https://github.com/firemover/A2A-paperclip-adapter`).
 > Твоя задача:
 > 1. Убедись, что твой A2A-сервер запущен и отвечает по `/.well-known/agent-card.json` и JSON-RPC 2.0 (`SendMessage`/`GetTask` для A2A v1.0.1 или `message/send`/`tasks/get` для v0.3). Если A2A-интерфейса ещё нет — разверни обёртку на базе `examples/minimal-a2a-agent.mjs`.
 > 2. Установи коннектор `a2a_agent` в Paperclip командой `npx paperclip-a2a-adapter install --npm --paperclip <URL Paperclip> --json` (или в UI: **Settings → Adapters → Install from npm → `paperclip-a2a-adapter`**).

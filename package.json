@@ -8,13 +8,13 @@
     "access": "public"
   },
   "author": "Continuum Contributors",
-  "homepage": "https://github.com/firemover/continuum-paperclip-adapter#readme",
+  "homepage": "https://github.com/firemover/A2A-paperclip-adapter#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/firemover/continuum-paperclip-adapter.git"
+    "url": "git+https://github.com/firemover/A2A-paperclip-adapter.git"
   },
   "bugs": {
-    "url": "https://github.com/firemover/continuum-paperclip-adapter/issues"
+    "url": "https://github.com/firemover/A2A-paperclip-adapter/issues"
   },
   "keywords": [
     "paperclip",

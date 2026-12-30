@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${REPO_URL:-https://github.com/firemover/continuum-paperclip-adapter.git}"
+REPO_URL="${REPO_URL:-https://github.com/firemover/A2A-paperclip-adapter.git}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/share/paperclip-a2a-adapter}"
 PAPERCLIP_URL="${PAPERCLIP_URL:-http://127.0.0.1:3100}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
