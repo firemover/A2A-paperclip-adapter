@@ -218,16 +218,19 @@ export async function cmdProbe(args, { fetcher = globalThis.fetch, silent = fals
     signal,
     allowInsecureRemoteHttp: Boolean(args['allow-http']),
   });
-  const protocolFamily = detectProtocolFamily(discovered.card, 'auto');
+  const protocolFamily = discovered.protocolFamily || detectProtocolFamily(discovered.card, 'auto');
   const report = {
     ok: true,
     endpoint: discovered.endpoint,
+    rpcEndpoint: discovered.rpcEndpoint || discovered.endpoint,
     resolvedCardUrl: discovered.resolvedCardUrl,
     name: discovered.card.name || null,
     version: discovered.card.version || null,
-    protocolVersion: discovered.card.protocolVersion || protocolFamily,
+    protocolVersion: discovered.selectedInterface?.protocolVersion || discovered.card.protocolVersion || protocolFamily,
     protocolFamily,
-    preferredTransport: discovered.card.preferredTransport || 'JSONRPC',
+    ...(discovered.tenant ? { tenant: discovered.tenant } : {}),
+    ...(discovered.crossOriginInterfaceUrl ? { crossOriginInterfaceUrl: discovered.crossOriginInterfaceUrl } : {}),
+    preferredTransport: discovered.selectedInterface?.protocolBinding || discovered.card.preferredTransport || 'JSONRPC',
     capabilities: discovered.capabilities,
     skillsCount: discovered.skills.length,
     securitySchemes: Object.keys(discovered.securitySchemes),

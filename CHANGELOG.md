@@ -4,6 +4,18 @@ All notable changes to `paperclip-a2a-adapter` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-30
+
+### Added
+- **Full Official A2A v1.0.1 JSON-RPC & SSE Alignment (PR #2)**:
+  - `AgentCard.supportedInterfaces` discovery (`protocolBinding: "JSONRPC"`, `1.0` / `1.0.1` / `0.3` version matching, `tenant` routing) without requiring legacy `preferredTransport`.
+  - Origin-pinned endpoint selection and credential isolation: adopts same-origin `supportedInterfaces[].url` paths (e.g. `/a2a/v1`) while refusing to redirect RPC traffic or configured `authHeaders` cross-origin.
+  - Strict A2A v1.0.1 wire framing: `A2A-Version: 1.0` and `Accept: application/a2a+json` headers, `ROLE_USER` / `ROLE_AGENT`, kind-less `{ text }` / `{ data }` / `{ url }` parts, `configuration: { returnImmediately: true }`, oneof `SendMessageResponse` / `StreamResponse` unwrapping (`task`, `message`, `statusUpdate`, `artifactUpdate`), SSE snapshot + delta merging, and bare `Task` validation on `GetTask` / `CancelTask`.
+  - Upgraded `examples/minimal-a2a-agent.mjs` into a dual-stack A2A `1.0.1` + `0.3.0` reference server (`A2A_PROTOCOL_VERSION=dual|1.0|0.3`).
+
+### Changed
+- Removed silent `-32601` cross-version resend (`v1.0 -> v0.3`) on `SendMessage` to prevent ambiguous duplicate execution across mismatched protocol versions.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added
