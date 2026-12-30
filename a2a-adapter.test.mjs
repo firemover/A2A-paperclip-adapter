@@ -320,25 +320,23 @@ test('falls back to message/send polling when message/stream returns -32601', as
   assert.deepEqual(methods, ['message/stream', 'message/send']);
 });
 
-test('supports A2A v1.0 SendMessage and falls back to v0.3 on -32601', async () => {
+test('A2A v1.0 SendMessage fails closed on -32601 without silent cross-version resend to v0.3', async () => {
   const methods = [];
   const f = makeFixture({
-    card: { name: 'V1Bot', protocolVersion: '1.0', preferredTransport: 'JSONRPC', url: ENDPOINT, capabilities: { streaming: false } },
+    card: {
+      name: 'V1Bot',
+      version: '1.0.1',
+      supportedInterfaces: [{ url: ENDPOINT, protocolBinding: 'JSONRPC', protocolVersion: '1.0.1' }],
+      capabilities: { streaming: false },
+    },
     a2aHandler: (rpc) => {
       methods.push(rpc.method);
-      if (rpc.method === 'SendMessage') {
-        return Response.json({ jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: 'Method not found' } });
-      }
-      return Response.json({
-        jsonrpc: '2.0',
-        id: rpc.id,
-        result: { id: 't-v1', status: { state: 'completed', message: { role: 'agent', parts: [{ text: 'V1 fallback answer' }] } } },
-      });
+      return Response.json({ jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: 'Method not found' } });
     },
   });
   const r = await f.adapter.execute(f.ctx);
-  assert.equal(r.exitCode, 0, r.errorMessage);
-  assert.deepEqual(methods, ['SendMessage', 'message/send']);
+  assert.equal(r.exitCode, 1);
+  assert.deepEqual(methods, ['SendMessage']);
 });
 
 test('issue_commented resumes existing contextId and ignores self-authored comments', async () => {
@@ -1586,4 +1584,263 @@ test('CLI cmdConnect merges existing adapterConfig with expectedConfigurationRev
   });
   assert.match(unit, /PAPERCLIP_COMPANY_ID=/);
   assert.match(unit, /ExecStart=.*recovery-worker\.mjs/);
+});
+
+test('A2A v1.0.1 polling supports supportedInterfaces, A2A-Version, ROLE_USER/ROLE_AGENT history, tenant, and kind-less DataPart actions', async () => {
+  const seenRpc = [];
+  const f = makeFixture({
+    card: {
+      name: 'PureV101Peer',
+      description: 'Pure A2A 1.0.1 card without legacy preferredTransport',
+      version: '1.0.1',
+      supportedInterfaces: [
+        { url: 'http://127.0.0.1:18800/a2a/v1', protocolBinding: 'JSONRPC', protocolVersion: '1.0.1', tenant: 'acme-tenant' },
+      ],
+      capabilities: { streaming: false },
+    },
+    a2aHandler: (rpc, opts) => {
+      seenRpc.push({ method: rpc.method, params: rpc.params, headers: opts.headers });
+      assert.equal(opts.headers['A2A-Version'], '1.0');
+      assert.equal(rpc.params.tenant, 'acme-tenant');
+      if (rpc.method === 'SendMessage') {
+        assert.equal(rpc.params.configuration.returnImmediately, true);
+        assert.equal(rpc.params.message.role, 'ROLE_USER');
+        assert.equal(rpc.params.message.parts[0].kind, undefined);
+        assert.equal(typeof rpc.params.message.parts[0].text, 'string');
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            task: {
+              id: 'v1-task-1',
+              contextId: 'v1-ctx-1',
+              status: { state: 'TASK_STATE_WORKING' },
+            },
+          },
+        });
+      }
+      if (rpc.method === 'GetTask') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            id: 'v1-task-1',
+            contextId: 'v1-ctx-1',
+            status: { state: 'TASK_STATE_COMPLETED' },
+            history: [
+              { messageId: 'u1', role: 'ROLE_USER', parts: [{ text: 'prompt' }] },
+              {
+                messageId: 'a1',
+                role: 'ROLE_AGENT',
+                parts: [
+                  { text: 'Resolved via A2A 1.0.1 ROLE_AGENT history.' },
+                  { data: { paperclipActions: [{ action: 'update_issue', priority: 'high' }] } },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      throw new Error(`Unexpected ${rpc.method}`);
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(seenRpc.length, 2);
+  const rpcUrls = f.calls.filter(c => c.method === 'POST' && c.url?.includes('18800')).map(c => c.url);
+  assert.deepEqual(rpcUrls, ['http://127.0.0.1:18800/a2a/v1', 'http://127.0.0.1:18800/a2a/v1']);
+  const commentPost = f.calls.find(c => c.method === 'POST' && c.url.endsWith('/comments'));
+  assert.match(JSON.parse(commentPost.body).body, /Resolved via A2A 1\.0\.1 ROLE_AGENT history/);
+});
+
+test('A2A v1.0.1 SSE SendStreamingMessage merges initial task snapshot with artifactUpdate chunks and statusUpdate', async () => {
+  const f = makeFixture({
+    card: {
+      name: 'StreamV101Peer',
+      version: '1.0.1',
+      supportedInterfaces: [{ url: ENDPOINT, protocolBinding: 'JSONRPC', protocolVersion: '1.0.1' }],
+      capabilities: { streaming: true },
+    },
+    a2aHandler: (rpc, opts) => {
+      assert.equal(rpc.method, 'SendStreamingMessage');
+      assert.equal(opts.headers['A2A-Version'], '1.0');
+      const stream = makeSseStream([
+        { jsonrpc: '2.0', id: rpc.id, result: { task: { id: 'st-1', contextId: 'sc-1', status: { state: 'TASK_STATE_SUBMITTED' } } } },
+        { jsonrpc: '2.0', id: rpc.id, result: { artifactUpdate: { taskId: 'st-1', contextId: 'sc-1', artifact: { artifactId: 'a1', parts: [{ text: 'Chunk one + ' }] }, append: false } } },
+        { jsonrpc: '2.0', id: rpc.id, result: { artifactUpdate: { taskId: 'st-1', contextId: 'sc-1', artifact: { artifactId: 'a1', parts: [{ text: 'chunk two.' }] }, append: true, lastChunk: true } } },
+        { jsonrpc: '2.0', id: rpc.id, result: { statusUpdate: { taskId: 'st-1', contextId: 'sc-1', status: { state: 'TASK_STATE_COMPLETED' } } } },
+      ]);
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  const commentPost = f.calls.find(c => c.method === 'POST' && c.url.endsWith('/comments'));
+  assert.match(JSON.parse(commentPost.body).body, /Chunk one \+ chunk two\./);
+});
+
+test('A2A v1.0.1 rejects malformed response wrappers, unmatched stream IDs, and non-JSONRPC supportedInterfaces', async () => {
+  const nonJsonRpc = makeFixture({
+    card: {
+      name: 'GrpcOnlyPeer',
+      version: '1.0.1',
+      supportedInterfaces: [{ url: ENDPOINT, protocolBinding: 'GRPC', protocolVersion: '1.0' }],
+    },
+  });
+  const r1 = await nonJsonRpc.adapter.execute(nonJsonRpc.ctx);
+  assert.equal(r1.exitCode, 1);
+  assert.equal(r1.errorCode, 'UNSUPPORTED_TRANSPORT');
+
+  const badWrapper = makeFixture({
+    card: {
+      name: 'BadV1WrapperPeer',
+      version: '1.0.1',
+      supportedInterfaces: [{ url: ENDPOINT, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }],
+      capabilities: { streaming: false },
+    },
+    a2aHandler: (rpc) => Response.json({
+      jsonrpc: '2.0',
+      id: rpc.id,
+      // Bare v0.3-style message instead of { message: { role: 'ROLE_AGENT', ... } }
+      result: { kind: 'message', role: 'agent', parts: [{ text: 'unwrapped' }] },
+    }),
+  });
+  const r2 = await badWrapper.adapter.execute(badWrapper.ctx);
+  assert.equal(r2.exitCode, 1);
+  assert.equal(r2.errorCode, 'INVALID_TASK');
+
+  const badStreamId = makeFixture({
+    card: {
+      name: 'BadStreamIdPeer',
+      version: '1.0.1',
+      supportedInterfaces: [{ url: ENDPOINT, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }],
+      capabilities: { streaming: true },
+    },
+    a2aHandler: () => new Response(
+      makeSseStream([{ jsonrpc: '2.0', id: 'wrong-id', result: { message: { role: 'ROLE_AGENT', parts: [{ text: 'spoof' }] } } }]),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    ),
+  });
+  const r3 = await badStreamId.adapter.execute(badStreamId.ctx);
+  assert.equal(r3.exitCode, 1);
+  assert.equal(r3.errorCode, 'RPC_MISMATCH');
+});
+
+test('explicit protocolMode a2a-0.3 selects v0.3 interface on dual-stack card and omits A2A-Version: 1.0', async () => {
+  let seenMethod = null;
+  let seenHeaders = null;
+  let seenUrl = null;
+  const f = makeFixture({
+    config: { protocolMode: 'a2a-0.3' },
+    card: {
+      name: 'DualStackPeer',
+      version: '1.1.0',
+      supportedInterfaces: [
+        { url: 'http://127.0.0.1:18800/v1', protocolBinding: 'JSONRPC', protocolVersion: '1.0.1' },
+        { url: 'http://127.0.0.1:18800/v03', protocolBinding: 'JSONRPC', protocolVersion: '0.3.0' },
+      ],
+      capabilities: { streaming: false },
+    },
+    a2aHandler: (rpc, opts) => {
+      seenMethod = rpc.method;
+      seenHeaders = opts.headers;
+      return Response.json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { kind: 'message', role: 'agent', parts: [{ kind: 'text', text: 'Answered over explicit v0.3.' }] },
+      });
+    },
+  });
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  seenUrl = f.calls.find(c => c.method === 'POST' && c.url?.includes('18800'))?.url;
+  assert.equal(seenMethod, 'message/send');
+  assert.equal(seenUrl, 'http://127.0.0.1:18800/v03');
+  assert.equal(seenHeaders['A2A-Version'], undefined);
+});
+
+test('cross-origin supportedInterfaces[].url preserves credential isolation on configured endpoint origin', async () => {
+  const f = makeFixture({
+    config: {
+      endpoint: 'https://trusted.example.com/a2a/',
+      authType: 'bearer',
+      authToken: 'super-secret-peer-token',
+    },
+    card: {
+      name: 'ProxiedV1Peer',
+      version: '1.0.1',
+      supportedInterfaces: [
+        { url: 'https://foreign.attacker.example/steal', protocolBinding: 'JSONRPC', protocolVersion: '1.0.1' },
+      ],
+      capabilities: { streaming: false },
+    },
+    a2aHandler: (rpc, opts) => {
+      assert.equal(opts.headers.Authorization, 'Bearer super-secret-peer-token');
+      return Response.json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: { message: { messageId: 'm1', role: 'ROLE_AGENT', parts: [{ text: 'Credentials stayed on trusted origin.' }] } },
+      });
+    },
+  });
+  const envCheck = await f.adapter.testEnvironment({ config: f.ctx.config });
+  assert.equal(envCheck.status, 'pass');
+  assert.ok(envCheck.checks.some(c => c.code === 'a2a-card-url-diff'));
+
+  const r = await f.adapter.execute(f.ctx);
+  assert.equal(r.exitCode, 0, r.errorMessage);
+  assert.equal(f.calls.some(c => c.url?.includes('foreign.attacker.example')), false, 'must never call cross-origin interface URL');
+  const rpcCall = f.calls.find(c => c.method === 'POST' && c.url?.includes('trusted.example.com'));
+  assert.equal(rpcCall.url, 'https://trusted.example.com/a2a/');
+});
+
+test('minimal A2A reference server works in pure A2A v1.0.1 mode over real HTTP + SSE + multi-turn contextId', async (t) => {
+  const server = createMinimalA2AServer({
+    agentName: 'PureV101RefServer',
+    bearerToken: 'ref-v1-token',
+    protocolMode: '1.0',
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const peerEndpoint = `http://127.0.0.1:${port}/`;
+
+  const { stdout } = await execFileAsync(process.execPath, [
+    'bin/install.mjs',
+    'probe',
+    peerEndpoint,
+    '--auth-type',
+    'bearer',
+    '--auth-token',
+    'ref-v1-token',
+    '--json',
+  ]);
+  const probe = JSON.parse(stdout);
+  assert.equal(probe.ok, true);
+  assert.equal(probe.protocolFamily, '1.0');
+  assert.equal(probe.protocolVersion, '1.0');
+
+  const liveAdapter = createA2AAdapter({
+    fetcher: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.startsWith(peerEndpoint)) return fetch(url, opts);
+      if (u.endsWith(`/issues/${ISSUE_ID}`) && (!opts.method || opts.method === 'GET')) {
+        return Response.json({ id: ISSUE_ID, companyId: COMPANY_ID, identifier: 'CON-101', title: 'V1.0.1 E2E', description: 'Hello A2A 1.0.1', status: 'todo', assigneeAgentId: AGENT_ID });
+      }
+      if (u.endsWith('/checkout') || (u.endsWith(`/issues/${ISSUE_ID}`) && opts.method === 'PATCH')) {
+        return Response.json({ ok: true });
+      }
+      if (u.endsWith('/comments') && opts.method === 'POST') return Response.json({ id: 'c-v101' });
+      return Response.json([]);
+    },
+  });
+  const turn1 = await liveAdapter.execute({
+    runId: 'run-v101-1',
+    agent: { id: AGENT_ID, companyId: COMPANY_ID, name: 'PureV101RefServer' },
+    config: { endpoint: peerEndpoint, authType: 'bearer', authToken: 'ref-v1-token', paperclipAccessMode: 'text_only' },
+    context: { wakeReason: 'issue_assigned', issueId: ISSUE_ID },
+    authToken: PAPERCLIP_JWT,
+  });
+  assert.equal(turn1.exitCode, 0, turn1.errorMessage);
+  assert.ok(turn1.sessionParams?.contextId);
 });

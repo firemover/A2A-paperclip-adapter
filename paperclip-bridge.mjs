@@ -430,12 +430,12 @@ export function extractPaperclipActions(rawText, rawA2AResult) {
     return '';
   }).trim();
 
-  // 2. Check A2A DataParts for { paperclipActions: [...] }
+  // 2. Check A2A DataParts (v0.3 kind === 'data' or v1.0 kind-less { data: ... }) for { paperclipActions: [...] }
   const collectParts = (parts) => {
     if (!Array.isArray(parts)) return;
     for (const part of parts) {
       const kind = part?.kind ?? part?.type;
-      if (kind === 'data' && part?.data && typeof part.data === 'object') {
+      if ((kind === 'data' || kind === undefined) && part?.data && typeof part.data === 'object') {
         const list = part.data.paperclipActions || part.data.actions;
         if (Array.isArray(list)) actions.push(...list);
       }
