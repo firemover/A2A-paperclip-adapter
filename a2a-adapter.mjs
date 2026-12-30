@@ -569,6 +569,7 @@ export function createA2AAdapter({
           endpoint: config.endpoint,
           cardUrl: config.cardUrl,
           expectedCardName: config.expectedCardName,
+          protocolMode: config.protocolMode,
           authHeaders: config.authHeaders,
           fetcher,
           delay,
@@ -576,9 +577,10 @@ export function createA2AAdapter({
           allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
         });
         const client = createA2AClient({
-          endpoint: config.endpoint,
+          endpoint: discovered.rpcEndpoint || config.endpoint,
           authHeaders: config.authHeaders,
-          protocolFamily: detectProtocolFamily(discovered.card, config.protocolMode),
+          protocolFamily: discovered.protocolFamily || detectProtocolFamily(discovered.card, config.protocolMode),
+          tenant: discovered.tenant || '',
           fetcher,
           delay,
           runId: `hire-${payload.agentId}`,
@@ -631,6 +633,7 @@ export function createA2AAdapter({
           endpoint: config.endpoint,
           cardUrl: config.cardUrl,
           expectedCardName: config.expectedCardName,
+          protocolMode: config.protocolMode,
           authHeaders: config.authHeaders,
           fetcher,
           delay,
@@ -638,14 +641,21 @@ export function createA2AAdapter({
           allowInsecureRemoteHttp: config.allowInsecureRemoteHttp,
         });
         const { card, capabilities, skills, securitySchemes } = discovered;
-        const family = detectProtocolFamily(card, config.protocolMode);
+        const family = discovered.protocolFamily || detectProtocolFamily(card, config.protocolMode);
         checks.push({
           code: 'a2a-agent-card',
           level: 'info',
-          message: `Connected to A2A agent "${card.name || 'Unnamed'}" (v${card.version || '?'}, protocol ${card.protocolVersion || family}, streaming: ${capabilities.streaming ? 'yes' : 'no'}, skills: ${skills.length}).`,
+          message: `Connected to A2A agent "${card.name || 'Unnamed'}" (v${card.version || '?'}, protocol ${discovered.selectedInterface?.protocolVersion || card.protocolVersion || family}, streaming: ${capabilities.streaming ? 'yes' : 'no'}, skills: ${skills.length}).`,
         });
 
-        if (card.url) {
+        if (discovered.crossOriginInterfaceUrl) {
+          checks.push({
+            code: 'a2a-card-url-diff',
+            level: 'info',
+            message: `Agent Card interface advertises cross-origin URL ${discovered.crossOriginInterfaceUrl}; keeping configured endpoint ${config.endpoint} to preserve credential isolation.`,
+            hint: 'This is normal behind a tunnel/proxy; credentials and RPC traffic stay pinned to your configured origin.',
+          });
+        } else if (card.url) {
           try {
             if (canonicalCompareUrl(card.url) !== canonicalCompareUrl(config.endpoint)) {
               checks.push({
@@ -805,6 +815,9 @@ export function createA2AAdapter({
       let cancelListener = null;
       let cancelPromise = null;
       let timeoutSignal = null;
+      let activeRpcEndpoint = config.endpoint;
+      let activeProtocolFamily = config.protocolMode === 'a2a-1.0' ? '1.0' : '0.3';
+      let activeRpcTenant = '';
 
       try {
         if (typeof ctx.onCancellationReady === 'function') {
@@ -820,6 +833,7 @@ export function createA2AAdapter({
           endpoint: config.endpoint,
           cardUrl: config.cardUrl,
           expectedCardName: config.expectedCardName,
+          protocolMode: config.protocolMode,
           authHeaders: config.authHeaders,
           fetcher,
           delay,
@@ -828,21 +842,27 @@ export function createA2AAdapter({
         });
 
         const agentCardName = discovered.card.name || 'A2A Agent';
-        const protocolFamily = detectProtocolFamily(discovered.card, config.protocolMode);
+        const protocolFamily = discovered.protocolFamily || detectProtocolFamily(discovered.card, config.protocolMode);
+        const rpcEndpoint = discovered.rpcEndpoint || config.endpoint;
+        const rpcTenant = discovered.tenant || '';
+        activeRpcEndpoint = rpcEndpoint;
+        activeProtocolFamily = protocolFamily;
+        activeRpcTenant = rpcTenant;
         const useStreaming =
           config.transportMode === 'streaming' ||
           (config.transportMode === 'auto' && discovered.capabilities.streaming);
 
-        await log(`[a2a] Peer "${agentCardName}" ready (protocol v${protocolFamily}, streaming=${useStreaming})`);
+        await log(`[a2a] Peer "${agentCardName}" ready (protocol v${protocolFamily}, streaming=${useStreaming}, endpoint=${rpcEndpoint}${rpcTenant ? `, tenant=${rpcTenant}` : ''})`);
 
         await ctx.onMeta?.({
           adapterType: ADAPTER_TYPE,
           command: 'a2a-jsonrpc',
           commandNotes: [
-            `endpoint=${config.endpoint}`,
+            `endpoint=${rpcEndpoint}`,
             `peer=${agentCardName}`,
             `protocol=${protocolFamily}`,
             `transport=${useStreaming ? 'stream' : 'poll'}`,
+            ...(rpcTenant ? [`tenant=${rpcTenant}`] : []),
           ],
           context: { wakeReason, issueId: issueId || undefined },
         });
@@ -1041,9 +1061,10 @@ export function createA2AAdapter({
         const paperclipMetadata = buildPaperclipMetadata({ config, ctx, enriched, skills, attribution });
 
         const client = createA2AClient({
-          endpoint: config.endpoint,
+          endpoint: rpcEndpoint,
           authHeaders: config.authHeaders,
           protocolFamily,
+          tenant: rpcTenant,
           fetcher,
           delay,
           runId: ctx.runId || 'run',
@@ -1294,9 +1315,10 @@ export function createA2AAdapter({
           if (!cancelPromise) {
             // Best-effort cancel if abort/timeout fired with an active peer task
             const cancelClient = createA2AClient({
-              endpoint: config.endpoint,
+              endpoint: activeRpcEndpoint,
               authHeaders: config.authHeaders,
-              protocolFamily: config.protocolMode === 'a2a-1.0' ? '1.0' : '0.3',
+              protocolFamily: activeProtocolFamily,
+              tenant: activeRpcTenant,
               fetcher,
               delay,
               runId: ctx.runId || 'run',

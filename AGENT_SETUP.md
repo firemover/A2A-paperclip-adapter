@@ -19,23 +19,23 @@
 
 ### Обязательно
 1. **Agent Card** по адресу `GET /.well-known/agent-card.json` (или fallback `GET /.well-known/agent.json`):
-   ```json
-   {
-     "name": "MyAgent",
-     "description": "What this agent does",
-     "url": "http://127.0.0.1:18900/",
-     "version": "1.0.0",
-     "protocolVersion": "0.3.0",
-     "preferredTransport": "JSONRPC",
-     "capabilities": { "streaming": true }
-   }
-   ```
-2. **JSON-RPC 2.0 POST** на `endpoint` (`Content-Type: application/json`):
-   - `message/send` (A2A v0.3) или `SendMessage` (A2A v1.0) — принимает `{ message: { role: "user", messageId, contextId?, parts: [{ kind: "text", text }], metadata: { paperclip } }, configuration: { blocking: false } }`.
-   - Возвращает либо:
-     - `Task` (`{ id, contextId, status: { state }, artifacts: [{ parts: [{ kind: "text", text }] }] }`), либо
-     - прямой `Message` (`{ kind: "message", role: "agent", contextId, parts: [{ kind: "text", text }] }`).
-   - `tasks/get` (или `GetTask`) — если `message/send` вернул `submitted`/`working`, адаптер опрашивает `tasks/get` до терминального состояния (`completed`, `input-required`, `failed`, `canceled`, `rejected`). Идемпотентные запросы `tasks/get` и `Agent Card` автоматически повторяются до 3 раз при временных сетевых сбоях (`502`/`503`/`504`/`429`).
+   - **A2A v1.0.1 (рекомендуется)**:
+     ```json
+     {
+       "name": "MyAgent",
+       "description": "What this agent does",
+       "version": "1.1.0",
+       "supportedInterfaces": [
+         { "url": "http://127.0.0.1:18900/", "protocolBinding": "JSONRPC", "protocolVersion": "1.0" }
+       ],
+       "capabilities": { "streaming": true }
+     }
+     ```
+   - **A2A v0.3.0 (обратная совместимость)**: `url`, `protocolVersion: "0.3.0"`, `preferredTransport: "JSONRPC"`.
+2. **JSON-RPC 2.0 POST** на `endpoint` (или same-origin путь из `supportedInterfaces[].url`):
+   - **В режиме A2A v1.0.1**: заголовок `A2A-Version: 1.0`, методы `SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, запрос `{ tenant?, message: { role: "ROLE_USER", messageId, contextId?, parts: [{ text }] }, configuration: { returnImmediately: true } }`, ответ `SendMessage` в oneof-обёртке `{ task: Task }` или `{ message: { role: "ROLE_AGENT", parts: [{ text }] } }`, ответ `GetTask`/`CancelTask` — чистый объект `Task` (`TASK_STATE_WORKING`, `TASK_STATE_COMPLETED`, `TASK_STATE_INPUT_REQUIRED`, `TASK_STATE_CANCELED` и т.д.).
+   - **В режиме A2A v0.3**: методы `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, запрос `{ message: { role: "user", messageId, contextId?, parts: [{ kind: "text", text }] }, configuration: { blocking: false } }`.
+   - Коннектор **не делает скрытый повтор v1.0 → v0.3** при `-32601` (чтобы избежать двойного выполнения), а учётные данные (`authHeaders`) никогда не отправляются на другой origin, даже если он указан в `supportedInterfaces[].url`.
 
 ### Авторство задач и комментариев (`Source Attribution`)
 На **каждом** ходу (включая последующие комментарии в существующем `contextId`) коннектор передаёт достоверные данные об отправителе из Paperclip в двух местах:

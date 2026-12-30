@@ -1,8 +1,8 @@
-# Paperclip Universal A2A Connector (`paperclip-a2a-adapter` v1.0.0)
+# Paperclip Universal A2A Connector (`paperclip-a2a-adapter` v1.1.0)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20.0.0-339933.svg)](package.json)
-[![Protocol: A2A v0.3 & v1.0](https://img.shields.io/badge/Protocol-A2A%20v0.3%20%7C%20v1.0-6f42c1.svg)](AGENT_SETUP.md)
+[![Protocol: A2A v0.3 & v1.0.1](https://img.shields.io/badge/Protocol-A2A%20v0.3%20%7C%20v1.0.1-6f42c1.svg)](AGENT_SETUP.md)
 
 Production-grade external adapter (`a2a_agent`) and SRE CLI (`paperclip-a2a`) connecting **[Paperclip](https://github.com/paperclipai/paperclip)** to **any AI agent implementing the Agent2Agent (A2A) protocol** — with zero third-party npm runtime dependencies, multi-turn `contextId` sessions, verified sender attribution, structured Paperclip actions, and an optional crash-safe SQLite durable comment queue.
 
@@ -98,11 +98,11 @@ node bin/install.mjs doctor --paperclip http://127.0.0.1:3100 --company CON --js
 
 ---
 
-## Ключевые возможности (`v1.0.0`)
+## Ключевые возможности (`v1.1.0`)
 
 | Категория | Что реализовано |
 |---|---|
-| **Протоколы A2A** | Автообнаружение `/.well-known/agent-card.json` и `/.well-known/agent.json` (или `cardUrl`), **A2A v0.3** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) и **A2A v1.0** (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`) с автооткатом при `-32601`. |
+| **Протоколы A2A (`v0.3` & `v1.0.1`)** | Автообнаружение `/.well-known/agent-card.json` и `/.well-known/agent.json`, `supportedInterfaces` (`protocolBinding: "JSONRPC"`, `tenant`, выбор same-origin пути с изоляцией credentials), **A2A v1.0.1** (`A2A-Version: 1.0`, `ROLE_USER`/`ROLE_AGENT`, `returnImmediately: true`, `SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, oneof `{ task \| message \| statusUpdate \| artifactUpdate }`) и **A2A v0.3** (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) без скрытого кросс-версионного повтора. |
 | **Транспорт и устойчивость** | Real-time **SSE streaming** с автофоллбэком на polling; автоматический retry с экспоненциальным backoff для идемпотентных чтений (`discoverAgentCard`, `tasks/get`) при `429`/`502`/`503`/`504` и сетевых сбоях без риска дублирования `message/send`. |
 | **Верифицированное авторство (`Source Attribution`)** | На каждом ходу (включая follow-up комментарии в существующем `contextId`) передаёт `issue_creator` и `comment_author` (`id`, `name`, `role`, `type`) из `/api/companies/:id/user-directory` в контексте и в `message.metadata.paperclip.attribution` без утечки email. |
 | **Все функции Paperclip** | `AGENTS.md` Instructions Bundle, каталог Paperclip Skills (`listSkills`/`syncSkills`), полный контекст компании (задача, тред, документы, work products, команда, проекты, цели), `paperclip-actions` (`update_issue`, `create_subtask`, `upsert_document`, `create_work_product`, `comment_issue`, `request_approval`), `onHireApproved` и биллинг (`onUsage` / `costUsd`). |
