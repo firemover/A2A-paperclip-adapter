@@ -1874,3 +1874,18 @@ test('CLI cmdInstall --npm posts isLocalPath=false for remote npm registry insta
     version: '1.1.0',
   });
 });
+
+test('CLI runs --version when invoked through a symlinked bin path (npx/global install)', async () => {
+  const { mkdtempSync, symlinkSync, readFileSync: rf } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join: pjoin, dirname: pdir } = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath: f2p } = await import('node:url');
+  const root = pdir(f2p(import.meta.url));
+  const dir = mkdtempSync(pjoin(tmpdir(), 'pc-a2a-bin-'));
+  const link = pjoin(dir, 'paperclip-a2a');
+  symlinkSync(pjoin(root, 'bin', 'install.mjs'), link);
+  const out = execFileSync(process.execPath, [link, '--version'], { encoding: 'utf8' }).trim();
+  const pkg = JSON.parse(rf(pjoin(root, 'package.json'), 'utf8'));
+  assert.ok(out.includes(pkg.version), `expected version ${pkg.version} in output: ${out}`);
+});

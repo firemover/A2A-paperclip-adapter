@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -832,6 +833,13 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  let entry = resolve(process.argv[1]);
+  try { entry = realpathSync(entry); } catch { /* keep unresolved path */ }
+  return import.meta.url === pathToFileURL(entry).href;
+}
+
+if (isMainModule()) {
   main();
 }
