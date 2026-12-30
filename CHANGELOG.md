@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Origin-pinned endpoint selection and credential isolation: adopts same-origin `supportedInterfaces[].url` paths (e.g. `/a2a/v1`) while refusing to redirect RPC traffic or configured `authHeaders` cross-origin.
   - Strict A2A v1.0.1 wire framing: `A2A-Version: 1.0` and `Accept: application/a2a+json` headers, `ROLE_USER` / `ROLE_AGENT`, kind-less `{ text }` / `{ data }` / `{ url }` parts, `configuration: { returnImmediately: true }`, oneof `SendMessageResponse` / `StreamResponse` unwrapping (`task`, `message`, `statusUpdate`, `artifactUpdate`), SSE snapshot + delta merging, and bare `Task` validation on `GetTask` / `CancelTask`.
   - Upgraded `examples/minimal-a2a-agent.mjs` into a dual-stack A2A `1.0.1` + `0.3.0` reference server (`A2A_PROTOCOL_VERSION=dual|1.0|0.3`).
+- **Public npm Registry Distribution (`paperclip-a2a-adapter`)**:
+  - Published to npmjs.org with SLSA provenance (`publishConfig.access: "public"`, `.github/workflows/release-npm.yml`) and added `--npm` remote installation flag to `paperclip-a2a install` / `connect`.
 
 ### Changed
 - Removed silent `-32601` cross-version resend (`v1.0 -> v0.3`) on `SendMessage` to prevent ambiguous duplicate execution across mismatched protocol versions.

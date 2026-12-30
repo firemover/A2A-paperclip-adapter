@@ -70,7 +70,7 @@ Usage:
   paperclip-a2a <command> [options]
 
 Core Commands:
-  install                 Install (or hot-reload) a2a_agent in Paperclip from this directory
+  install                 Install (or hot-reload) a2a_agent in Paperclip (local dir or --npm from npmjs.org)
   connect                 Probe an A2A agent, run test-environment, and create/update agent safely
   probe <endpoint>        Check an A2A agent's Agent Card, protocol, streaming, and auth schemes
   doctor                  Verify Paperclip health, a2a_agent registration, schema, and optional --company agents
@@ -89,6 +89,9 @@ Common Options:
   --paperclip <url>       Paperclip base URL (default: $PAPERCLIP_URL or http://127.0.0.1:3100)
   --email <email>         Paperclip board user email (or $PAPERCLIP_EMAIL)
   --password <password>   Paperclip board user password (or $PAPERCLIP_PASSWORD)
+  --npm                   Install/update paperclip-a2a-adapter in Paperclip directly from npmjs.org
+  --package <name>        Override npm package name when using --npm (default: paperclip-a2a-adapter)
+  --package-version <ver> Optional exact npm version when using --npm
   --json                  Print machine-readable JSON output (recommended for AI agents & automation)
   -v, --version           Print package version
   -h, --help              Show this help message
@@ -257,23 +260,43 @@ export async function cmdProbe(args, { fetcher = globalThis.fetch, silent = fals
 export async function cmdInstall(args, { fetcher = globalThis.fetch, silent = false } = {}) {
   const baseUrl = normalizePaperclipBase(args.paperclip);
   const headers = await paperclipAuthHeaders(baseUrl, args, fetcher);
+  const useNpm = Boolean(args.npm);
+  const npmPackage = typeof args.package === 'string' && args.package.trim()
+    ? args.package.trim()
+    : 'paperclip-a2a-adapter';
+  const npmVersion = typeof args['package-version'] === 'string' && args['package-version'].trim()
+    ? args['package-version'].trim()
+    : undefined;
   const localDir = resolve(args.path || REPO_ROOT);
 
-  const existing = await apiJson(`${baseUrl}/api/adapters/${ADAPTER_TYPE}`, { headers }, fetcher);
   let action = 'installed';
   let response;
-  if (existing.ok && existing.data?.loaded) {
-    response = await apiJson(`${baseUrl}/api/adapters/${ADAPTER_TYPE}/reload`, {
-      method: 'POST',
-      headers,
-    }, fetcher);
-    action = 'reloaded';
-  } else {
+  if (useNpm) {
     response = await apiJson(`${baseUrl}/api/adapters/install`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ packageName: localDir, isLocalPath: true }),
+      body: JSON.stringify({
+        packageName: npmPackage,
+        isLocalPath: false,
+        ...(npmVersion ? { version: npmVersion } : {}),
+      }),
     }, fetcher);
+    action = 'installed_from_npm';
+  } else {
+    const existing = await apiJson(`${baseUrl}/api/adapters/${ADAPTER_TYPE}`, { headers }, fetcher);
+    if (existing.ok && existing.data?.loaded) {
+      response = await apiJson(`${baseUrl}/api/adapters/${ADAPTER_TYPE}/reload`, {
+        method: 'POST',
+        headers,
+      }, fetcher);
+      action = 'reloaded';
+    } else {
+      response = await apiJson(`${baseUrl}/api/adapters/install`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ packageName: localDir, isLocalPath: true }),
+      }, fetcher);
+    }
   }
 
   if (!response.ok) {
@@ -288,7 +311,9 @@ export async function cmdInstall(args, { fetcher = globalThis.fetch, silent = fa
     action,
     adapterType: ADAPTER_TYPE,
     paperclipUrl: baseUrl,
-    localPath: localDir,
+    ...(useNpm
+      ? { packageName: npmPackage, ...(npmVersion ? { requestedVersion: npmVersion } : {}) }
+      : { localPath: localDir }),
     fieldsCount: Array.isArray(schemaRes.data?.fields) ? schemaRes.data.fields.length : 0,
     uiParserLoaded: parserRes.ok,
     result: response.data,
@@ -299,7 +324,11 @@ export async function cmdInstall(args, { fetcher = globalThis.fetch, silent = fa
       console.log(JSON.stringify(report, null, 2));
     } else {
       console.log(`OK: Adapter "${ADAPTER_TYPE}" ${action} in Paperclip (${baseUrl})`);
-      console.log(`  Local path:     ${localDir}`);
+      if (useNpm) {
+        console.log(`  npm package:    ${npmPackage}${npmVersion ? `@${npmVersion}` : ''}`);
+      } else {
+        console.log(`  Local path:     ${localDir}`);
+      }
       console.log(`  UI schema:      ${report.fieldsCount} fields`);
       console.log(`  UI log parser:  ${report.uiParserLoaded ? 'loaded' : 'not loaded'}`);
     }

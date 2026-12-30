@@ -1,5 +1,6 @@
 # Paperclip Universal A2A Connector (`paperclip-a2a-adapter` v1.1.0)
 
+[![npm version](https://img.shields.io/npm/v/paperclip-a2a-adapter.svg)](https://www.npmjs.com/package/paperclip-a2a-adapter)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20.0.0-339933.svg)](package.json)
 [![Protocol: A2A v0.3 & v1.0.1](https://img.shields.io/badge/Protocol-A2A%20v0.3%20%7C%20v1.0.1-6f42c1.svg)](AGENT_SETUP.md)
@@ -47,7 +48,31 @@ flowchart LR
 
 ## Быстрая установка / Quick Start
 
-### 1. One-liner установка (Linux / macOS)
+### 1. Из npm в 1 клик через UI Paperclip (без SSH и `git clone`)
+
+1. Откройте в Paperclip **Settings → Adapters → Install from npm**.
+2. Введите имя пакета **`paperclip-a2a-adapter`** и нажмите **Install**.
+3. Перейдите в **Agents → New Agent** → выберите **A2A Agent (Universal)** (`a2a_agent`), укажите **A2A Endpoint URL** → **Test Environment** → **Save**.
+
+Или установите и подключите агента с любой машины через **`npx`** (без клонирования репозитория):
+
+```bash
+# Установить адаптер из npm в локальный или удалённый Paperclip
+PAPERCLIP_EMAIL="admin@example.com" PAPERCLIP_PASSWORD="your-password" \
+  npx paperclip-a2a-adapter install --npm --paperclip http://127.0.0.1:3100 --json
+
+# Проверить и подключить вашего A2A-агента к компании
+PAPERCLIP_EMAIL="admin@example.com" PAPERCLIP_PASSWORD="your-password" \
+  npx paperclip-a2a-adapter connect \
+    --npm \
+    --paperclip http://127.0.0.1:3100 \
+    --company CON \
+    --endpoint http://127.0.0.1:18800/ \
+    --name "My A2A Agent" \
+    --json
+```
+
+### 2. One-liner скрипт из GitHub (Linux / macOS)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/firemover/continuum-paperclip-adapter/main/install.sh | bash
@@ -65,7 +90,7 @@ A2A_AGENT_NAME="My A2A Agent" \
   bash install.sh
 ```
 
-### 2. Через CLI (`paperclip-a2a` / `node bin/install.mjs`)
+### 3. Из локального клона репозитория (`paperclip-a2a` / `node bin/install.mjs`)
 
 ```bash
 git clone https://github.com/firemover/continuum-paperclip-adapter.git
@@ -90,7 +115,7 @@ node bin/install.mjs connect \
 node bin/install.mjs doctor --paperclip http://127.0.0.1:3100 --company CON --json
 ```
 
-### 3. Через веб-интерфейс Paperclip
+### 4. Из локальной папки через веб-интерфейс Paperclip
 
 1. Откройте **Settings → Adapters → Install from local directory** и укажите путь к каталогу репозитория.
 2. Откройте **Agents → New Agent** и выберите **A2A Agent (Universal)** (`a2a_agent`).

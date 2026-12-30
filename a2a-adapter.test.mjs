@@ -1844,3 +1844,33 @@ test('minimal A2A reference server works in pure A2A v1.0.1 mode over real HTTP 
   assert.equal(turn1.exitCode, 0, turn1.errorMessage);
   assert.ok(turn1.sessionParams?.contextId);
 });
+
+test('CLI cmdInstall --npm posts isLocalPath=false for remote npm registry installation', async () => {
+  const { cmdInstall } = await import('./bin/install.mjs');
+  const { readFile } = await import('node:fs/promises');
+  const pkg = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.publishConfig?.access, 'public');
+
+  let installPayload = null;
+  const mockFetcher = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.endsWith('/api/adapters/install') && opts.method === 'POST') {
+      installPayload = JSON.parse(opts.body);
+      return Response.json({ type: 'a2a_agent', version: '1.1.0', installed: true });
+    }
+    if (u.endsWith('/api/adapters/a2a_agent/config-schema')) return Response.json(getConfigSchema());
+    if (u.endsWith('/api/adapters/a2a_agent/ui-parser.js')) return new Response('module.exports={};', { status: 200 });
+    throw new Error(`Unhandled URL ${u}`);
+  };
+  const report = await cmdInstall(
+    { _: ['install'], npm: true, 'package-version': '1.1.0', paperclip: 'https://paperclip.example.com' },
+    { fetcher: mockFetcher, silent: true },
+  );
+  assert.equal(report.ok, true);
+  assert.equal(report.action, 'installed_from_npm');
+  assert.deepEqual(installPayload, {
+    packageName: 'paperclip-a2a-adapter',
+    isLocalPath: false,
+    version: '1.1.0',
+  });
+});

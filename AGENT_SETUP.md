@@ -6,12 +6,12 @@
 
 ## Быстрый промпт для вашего ИИ-агента (скопируйте и отправьте)
 
-> Прочитай `AGENT_SETUP.md` из репозитория `https://github.com/firemover/continuum-paperclip-adapter`.
+> Прочитай `AGENT_SETUP.md` пакета `paperclip-a2a-adapter` (`https://github.com/firemover/continuum-paperclip-adapter`).
 > Твоя задача:
-> 1. Убедись, что твой A2A-сервер запущен и отвечает по `/.well-known/agent-card.json` и JSON-RPC 2.0 (`message/send`, `tasks/get`, опционально `message/stream` и `tasks/cancel`). Если A2A-интерфейса ещё нет — разверни обёртку на базе `examples/minimal-a2a-agent.mjs`.
-> 2. Установи коннектор `a2a_agent` в Paperclip (`PAPERCLIP_URL=<URL Paperclip>`).
-> 3. Проверь свой endpoint командой `node bin/install.mjs probe <A2A_ENDPOINT> --json`.
-> 4. Подключи себя к компании `<COMPANY_PREFIX>` командой `node bin/install.mjs connect ... --json` и подтверди, что `node bin/install.mjs doctor --company <COMPANY_PREFIX> --json` вернул `"ok": true`.
+> 1. Убедись, что твой A2A-сервер запущен и отвечает по `/.well-known/agent-card.json` и JSON-RPC 2.0 (`SendMessage`/`GetTask` для A2A v1.0.1 или `message/send`/`tasks/get` для v0.3). Если A2A-интерфейса ещё нет — разверни обёртку на базе `examples/minimal-a2a-agent.mjs`.
+> 2. Установи коннектор `a2a_agent` в Paperclip командой `npx paperclip-a2a-adapter install --npm --paperclip <URL Paperclip> --json` (или в UI: **Settings → Adapters → Install from npm → `paperclip-a2a-adapter`**).
+> 3. Проверь свой endpoint командой `npx paperclip-a2a-adapter probe <A2A_ENDPOINT> --json`.
+> 4. Подключи себя к компании `<COMPANY_PREFIX>` командой `npx paperclip-a2a-adapter connect --npm ... --json` и подтверди, что `npx paperclip-a2a-adapter doctor --company <COMPANY_PREFIX> --json` вернул `"ok": true`.
 
 ---
 

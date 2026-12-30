@@ -4,6 +4,9 @@
   "description": "Production-ready Universal Paperclip external adapter and SRE CLI for any AI agent implementing the Agent2Agent (A2A v0.3 / v1.0.1) protocol",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "author": "Continuum Contributors",
   "homepage": "https://github.com/firemover/continuum-paperclip-adapter#readme",
   "repository": {
